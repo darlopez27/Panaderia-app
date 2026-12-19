@@ -173,14 +173,14 @@ try {
   const alertsB = await req('/api/alerts', { cookie: regB.cookie });
   check('alertas: B no ve pedidos de A', alertsB.data.latest_order_id === 0);
 
-  // ===== Cliente consulta estado con token; avance avisa en su chat =====
+  // ===== Cliente NO ve estados; solo respuestas manuales =====
   check('pedido por chat devuelve token de seguimiento', !!order.data.token);
   await req('/api/orders/' + order.data.order_id,
     { method: 'PATCH', cookie: cookieA, body: { status: 'listo' } });
   const status = await req('/api/order-status?token=' + order.data.token);
-  check('cliente ve estado listo y mensaje de aviso de la panadería',
-    status.data.order.status === 'listo' &&
-    status.data.messages.some(m => m.text.includes('listo')));
+  check('cliente no recibe estado ni mensajes automáticos de avance',
+    !('status' in status.data.order) &&
+    !status.data.messages.some(m => /horneando|listo|entregado|en espera|saliendo/i.test(m.text)));
 
   // ===== Entrega descuenta ingredientes (una sola vez) =====
   // Pedido de María: 2 panes. Harina por pan = 5/10 = 0.5 kg => descuenta 1 kg (10 -> 9)
@@ -252,8 +252,9 @@ try {
   check('frontend: sonido de alerta y polling de pedidos nuevos',
     appJs.includes('AudioContext') && appJs.includes('/api/alerts') &&
     appJs.includes('Activar alertas'));
-  check('frontend: cliente escucha estado de su pedido',
-    customerCode.includes('order-status'));
+  check('frontend: cliente solo escucha respuestas manuales, sin estados',
+    customerCode.includes('order-status') &&
+    !/horneando|en espera|saliendo|tu pedido avance/i.test(customerCode));
 
 
   // ===== Víveres (reventa) y elaborados genéricos =====
@@ -332,9 +333,9 @@ try {
   check('eliminar vívere', !costsV3.data.viveres.some(p => p.name === 'Atún en lata'));
 
   // Frontend: secciones y etiquetas de víveres / elaborados
-  check('frontend: inventario y costos con víveres y elaborados',
+  check('frontend: productos, fichas y costos con víveres y elaborados',
     appJs.includes('Vívere / reventa') && appJs.includes('precio de compra al proveedor') &&
-    appJs.includes('Elaborados (con receta)') && appJs.includes('pan de jamón'));
+    appJs.includes('Ficha de cada elaborado') && appJs.includes('pan de jamón'));
 
 
 
@@ -501,8 +502,8 @@ try {
     customerCode.includes('categoryArt') && customerCode.includes('menu-grid') &&
     customerCode.includes('product-grid') && customerCode.includes('price-pill') &&
     customerCode.includes('cart-confirm') && appJs.includes('Bebidas no alcohólicas'));
-  check('frontend admin: inventario agrupado por menú con buscador',
-    appJs.includes('Buscar en el inventario') && appJs.includes('data-inv-cat') &&
+  check('frontend admin: productos vendibles agrupados por menú con buscador',
+    appJs.includes('Buscar en productos vendibles') && appJs.includes('data-inv-cat') &&
     appJs.includes('admin-menu'));
 
   // Costos fijos: $600/mes entre 3000 unidades = $0.20 por unidad
@@ -594,15 +595,89 @@ try {
   check('frontend flujo elaborado: sin costo manual, receta guiada, precio por definir',
     appJs.includes('El costo sale de la receta') &&
     appJs.includes('Precio de venta $ (opcional por ahora)') &&
-    appJs.includes('Agregar receta ahora') &&
+    appJs.includes('Agregar ficha ahora') &&
     appJs.includes('Usar precio sugerido') &&
     appJs.includes('Precio por definir') &&
-    appJs.includes('Agregar ingrediente que falta'));
+    appJs.includes('Agregar ingrediente que falta (va a Ingredientes, no se vende)'));
   check('frontend ficha técnica: meta CMV, descripción, utilidad bruta, margen contribución, semáforo CMV',
     appJs.includes('Meta CMV') && appJs.includes('Descripción / receta del proceso') &&
     appJs.includes('Utilidad bruta') && appJs.includes('Margen de contribución') &&
     appJs.includes('Semáforo CMV') && appJs.includes('Ficha técnica producto final') &&
     appJs.includes('Cantidad producida'));
+
+  // ===== Reorganización: Productos / Fichas / Ingredientes / Costos =====
+  check('frontend: pestañas separadas con iconos (Productos, Fichas, Ingredientes, Costos)',
+    ['Productos','Fichas','Ingredientes','Costos','Clientes','Ajustes']
+      .every(t => appJs.includes(`'${t}'`)) &&
+    appJs.includes('viewProductos') && appJs.includes('viewFichas') &&
+    appJs.includes('viewIngredientes') && appJs.includes('viewCostos') &&
+    !appJs.includes('viewInventario'));
+  check('frontend: ingredientes no se venden, mapa de compras aparte',
+    appJs.includes('Ingredientes — mapa de compras') &&
+    appJs.includes('Estos no se venden') &&
+    appJs.includes('Nunca salen en el') &&
+    appJs.includes('Productos vendibles'));
+  // Ingrediente con precio intentado: queda sin precio y fuera de todo lo vendible
+  const levadura2 = await req('/api/products', { method: 'POST', cookie: cookieA,
+    body: { name: 'Levadura fresca', kind: 'ingrediente', unit: 'kg',
+            cost: 3, price: 99, gain_pct: 50, stock: 2, min_stock: 0 } });
+  const prodsSections = await req('/api/products', { cookie: cookieA });
+  const ingLev = prodsSections.data.ingredients.find(p => p.id === levadura2.data.id);
+  check('ingrediente: sin precio de venta, fuera de vendibles y de fichas',
+    ingLev && ingLev.price === 0 && ingLev.gain_pct === 0 &&
+    !prodsSections.data.sellable.some(p => p.id === levadura2.data.id) &&
+    !prodsSections.data.fichas.some(p => p.id === levadura2.data.id));
+  const pubIng = await req('/api/public/panaderia-la-espiga');
+  check('ingredientes nunca salen en el menú del cliente',
+    !pubIng.data.products.some(p => ['Levadura fresca','Harina','Levadura','Sal'].includes(p.name)) &&
+    pubIng.data.products.every(p => p.kind === 'producto' || p.kind === 'vivere'));
+  // Ficha individual por pan, ingrediente compartido con variantes
+  const canilla = await req('/api/products', { method: 'POST', cookie: cookieA,
+    body: { name: 'Pan canilla', kind: 'producto', category: 'Panadería', price: 0 } });
+  const gallego = await req('/api/products', { method: 'POST', cookie: cookieA,
+    body: { name: 'Pan gallego', kind: 'producto', category: 'Panadería', price: 0 } });
+  const harinaShared = prodsSections.data.ingredients.find(p => p.name === 'Harina');
+  const fichaCanilla = await req(`/api/products/${canilla.data.id}/recipe`,
+    { method: 'PUT', cookie: cookieA, body: { yield_units: 10, waste_pct: 3,
+      target_cmv_pct: 35, description: 'Canilla: amasar, formar, hornear.',
+      items: [{ ingredient_id: harinaShared.id, qty: 4 },
+              { ingredient_id: levadura2.data.id, qty: 0.1 }] } });
+  const fichaGallego = await req(`/api/products/${gallego.data.id}/recipe`,
+    { method: 'PUT', cookie: cookieA, body: { yield_units: 5, waste_pct: 3,
+      target_cmv_pct: 35, description: 'Gallego: fermentación larga.',
+      items: [{ ingredient_id: harinaShared.id, qty: 3 }] } });
+  // Canilla directo: (4x$1 + 0.1x$3)=$4.30 / (10x0.97)=$0.443; +fijos $0.20
+  // Gallego directo: $3 / (5x0.97)=$0.619; +fijos $0.20. Distintos: ficha individual.
+  check('ficha individual: canilla y gallego comparten harina con variantes y costos distintos',
+    Math.abs(fichaCanilla.data.product.cost_detail.ingredient_cost_batch - 4.3) < 0.001 &&
+    Math.abs(fichaCanilla.data.product.direct_cost - 4.3 / 9.7) < 0.001 &&
+    Math.abs(fichaGallego.data.product.direct_cost - 3 / 4.85) < 0.001 &&
+    fichaCanilla.data.product.description.includes('Canilla') &&
+    fichaGallego.data.product.description.includes('Gallego'));
+  const fichasB = await req('/api/products', { cookie: regB.cookie });
+  check('aislamiento: B sin fichas ni ingredientes de A',
+    fichasB.data.fichas.length === 0 && fichasB.data.ingredients.length === 0 &&
+    fichasB.data.sellable.length === 0);
+  // Estados internos no llegan al cliente; respuesta manual sí
+  const convStatus = await req('/api/conversations', { cookie: cookieA });
+  const convOrder = convStatus.data.conversations.find(c => c.order_id === order.data.order_id);
+  check('conversación sin mensajes automáticos de estado',
+    !convOrder || !convOrder.messages.some(m =>
+      m.sender === 'panaderia' && /horneando|está listo|fue entregado|en espera|saliendo/i.test(m.text)));
+  if (convOrder) {
+    await req(`/api/conversations/${convOrder.id}/reply`,
+      { method: 'POST', cookie: cookieA, body: { text: 'Gracias por tu pedido, te escribimos por aquí.' } });
+    const statusReply = await req('/api/order-status?token=' + order.data.token);
+    check('respuesta manual de la panadería sí llega al cliente, sin estado',
+      statusReply.data.messages.some(m => m.text.includes('Gracias por tu pedido')) &&
+      !('status' in statusReply.data.order));
+  }
+  check('frontend fichas: subtotal, pérdida, cantidad producida, costo total y por unidad',
+    appJs.includes('Fichas técnicas') && appJs.includes('su ficha individual') &&
+    appJs.includes('Sub-total') && appJs.includes('Pérdida / merma') &&
+    appJs.includes('Cantidad producida') && appJs.includes('Costo total') &&
+    appJs.includes('Costo por unidad') && appJs.includes('Crear y abrir su ficha'));
+
 
   // Tasa automática: servidor aparte con fuente simulada tipo dolarapi
   const http = await import('http');

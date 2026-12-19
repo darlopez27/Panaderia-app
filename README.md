@@ -36,7 +36,7 @@ Necesitas dos cuentas gratuitas: **GitHub** (donde vive el código) y
    Ábrela en el navegador de tu teléfono.
 2. Toca **«¿Primera vez? Crear cuenta de panadería»**, escribe el nombre de
    tu panadería, tu correo y una clave. Ya eres el administrador.
-3. En **Inventario** agrega tus productos con costo y precio.
+3. En **Ingredientes** carga la materia prima una vez; en **Productos** lo vendible; en **Fichas** la receta individual de cada elaborado.
    (Sin productos con precio, el chat no tiene qué ofrecer.)
 4. En **Ajustes** guarda tu número de WhatsApp con código de país.
 5. En **Hoy** copia tu **enlace de clientes** (termina en `/p/tu-panaderia`).
@@ -77,7 +77,7 @@ npm test
 
 ## Estructura
 
-- `server.js` — servidor completo (cuentas, pedidos, inventario, costos,
+- `server.js` — servidor completo (cuentas, pedidos, productos, fichas, ingredientes, costos,
   clientes, conversaciones, chat público). Postgres si existe
   `DATABASE_URL`; SQLite local si no.
 - `public/` — la aplicación que se ve en el teléfono (administrador +
@@ -88,7 +88,7 @@ npm test
 
 ## Elaborados, víveres, costos, edición y alertas
 
-- **Tres tipos en Inventario:** 🥐 *Elaborado* (todo lo que se hace en la
+- **Secciones separadas:** Productos vendibles, Fichas e Ingredientes. Tipos: 🥐 *Elaborado* (todo lo que se hace en la
   panadería: pan, dulces, galletas, pan de jamón, cachitos…), 🛒 *Vívere /
   reventa* (refresco, harinas, atún, helado, mantequilla, harina PAN, harina
   de trigo, mayonesa…) y 🧂 *Ingrediente* (harina, azúcar, sal, agua…).
@@ -98,7 +98,7 @@ npm test
   elaborados y víveres; al entregar se descuenta el stock del vívere.
 
 - **Receta por producto** (Costos → Agregar receta): ingredientes por tanda
-  (con su costo por kg/litro desde Inventario), unidades que salen, merma %,
+  (con su costo por kg/litro desde Ingredientes), unidades que salen, merma %,
   gas/luz, empaque, mano de obra y otros. Costo por unidad =
   (ingredientes + extras) ÷ (unidades × (1 − merma%)). Muestra ganancia,
   margen, precios sugeridos 30/40/50% y alerta roja **PÉRDIDA** si el precio
@@ -107,7 +107,7 @@ npm test
 - **Descuento al entregar:** al pasar un pedido a *entregado* se descuentan
   los ingredientes de la receta del elaborado y el stock del vívere (una sola
   vez) y avisa si falta stock.
-- **Editar y eliminar** en Pedidos, Clientes, Conversaciones, Inventario y
+- **Editar y eliminar** en Pedidos, Clientes, Conversaciones, Productos, Fichas, Ingredientes y
   recetas, con confirmación.
 - **Alertas:** con el panel abierto, un pedido nuevo suena (3 pitidos), sale
   aviso visual y marca la pestaña Pedidos. Botón «Activar alertas con sonido»
@@ -126,7 +126,7 @@ npm test
   ingrediente; el precio final utilizable entra en las recetas.
 - **Pre-elaborados:** sub-recetas (masa, relleno) con su receta, usable
   como ingrediente del producto final; el costo se suma solo.
-- **Categorías** con lista sugerida y filtro en Inventario y Costos.
+- **Categorías** con lista sugerida y filtro en Productos y Costos.
 - **Semáforo de costos:** 🟢 margen 30% o más · 🟡 10% a 29% ·
   🔴 menos de 10% o pérdida.
 - **Bolívares:** barra fija con la tasa BCV oficial automática
@@ -153,5 +153,13 @@ npm test
   según margen meta, ganancia por producto, margen, CMV y semáforo.
 - En reventa (víveres) se puede poner el **% de ganancia** sobre el costo
   del proveedor y el precio de venta se calcula solo; o precio manual.
-- El **Inventario** del administrador también va agrupado por el menú de
+- **Productos** del administrador también va agrupado por el menú de
   categorías, con buscador, para que muchos productos no tapen la pantalla.
+
+
+## Orden de trabajo (corrección de DARWIN)
+1. **🧂 Ingredientes:** levadura, harina de trigo panadera, aceite, azúcar, sal y agua se cargan una sola vez en el mapa de compras. **No se venden** y nunca salen en Productos ni en el menú del cliente.
+2. **🥐 Productos:** solo lo vendible (elaborados y víveres de reventa).
+3. **🧾 Fichas:** cada pan/producto tiene su ficha individual (francés, campesino, canilla, gallego…): ingredientes con cantidad y precio, costo de producción, subtotal, pérdida, cantidad producida, costo total, costo por unidad, meta CMV y precio de venta. Los ingredientes compartidos se reutilizan con variantes por producto.
+4. **💰 Costos:** costos fijos, semáforo, margen promedio y rentabilidad.
+5. El cliente **no recibe mensajes de estado** del pedido; solo respuestas manuales de la panadería en el chat.

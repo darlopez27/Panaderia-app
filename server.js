@@ -307,7 +307,7 @@ app.put('/api/settings', auth, wrap(async (req, res) => {
   res.json({ bakery: await getBakery(req.bakeryId) });
 }));
 
-// ---------- Productos / inventario / costos ----------
+// ---------- Productos vendibles / fichas / ingredientes / costos ----------
 // Diseño de costos (para que no haya pérdidas):
 // costo tanda = ingredientes (cantidad × costo por unidad del ingrediente)
 //             + extras (gas/luz + empaque + mano de obra + otros)
@@ -492,7 +492,11 @@ app.get('/api/products', auth, wrap(async (req, res) => {
   const menuCats = [...new Set(products
     .filter(p => p.kind === 'producto' || p.kind === 'vivere')
     .map(p => p.menu_category))];
-  res.json({ products, categories, category_suggestions: CATEGORIES,
+  res.json({ products,
+             sellable: products.filter(p => p.kind === 'producto' || p.kind === 'vivere'),
+             fichas: products.filter(p => p.kind === 'producto' || p.kind === 'preelaborado'),
+             ingredients: products.filter(p => p.kind === 'ingrediente'),
+             categories, category_suggestions: CATEGORIES,
              menu_categories: MENU_CATEGORIES.filter(c => menuCats.includes(c))
                .concat(menuCats.filter(c => !MENU_CATEGORIES.includes(c))) });
 }));
@@ -600,7 +604,9 @@ function productFields(p, cur = {}) {
   return {
     name: pick('name', ''), kind,
     unit: pick('unit', 'unidad') || 'unidad',
-    cost: +pick('cost', 0) || 0, price: +pick('price', 0) || 0,
+    cost: +pick('cost', 0) || 0,
+    // Ingredientes y pre-elaborados NO se venden: sin precio de venta.
+    price: (kind === 'ingrediente' || kind === 'preelaborado') ? 0 : (+pick('price', 0) || 0),
     stock: +pick('stock', 0) || 0, min_stock: +pick('min_stock', 0) || 0,
     category,
     supplier: String(pick('supplier', '') || '').trim(),
@@ -608,7 +614,7 @@ function productFields(p, cur = {}) {
     pack_unit: String(pick('pack_unit', '') || '').trim(),
     pack_price: Math.max(0, +pick('pack_price', 0) || 0),
     loss_pct: Math.min(95, Math.max(0, +pick('loss_pct', 0) || 0)),
-    gain_pct: Math.max(0, +pick('gain_pct', 0) || 0),
+    gain_pct: kind === 'vivere' ? Math.max(0, +pick('gain_pct', 0) || 0) : 0,
   };
 }
 app.post('/api/products', auth, wrap(async (req, res) => {
@@ -699,7 +705,7 @@ app.post('/api/orders', auth, wrap(async (req, res) => {
 // Al entregar (una sola vez): vívere descuenta su stock por unidad;
 // elaborado descuenta los ingredientes de su receta.
 // Devuelve avisos si el stock no alcanza (igual descuenta: queda
-// negativo y se ve el faltante en Inventario).
+// negativo y se ve el faltante en Ingredientes).
 async function deductIngredients(order) {
   const warnings = [];
   const items = await db.run('SELECT * FROM order_items WHERE order_id=?', [order.id]);
@@ -738,18 +744,10 @@ async function deductIngredients(order) {
   return warnings;
 }
 
-const STATUS_MSG = {
-  horneando: '👨‍🍳 Tu pedido ya se está horneando.',
-  listo: '✅ Tu pedido está listo.',
-  entregado: '🎉 Tu pedido fue entregado. ¡Gracias por tu compra!',
-  pendiente: 'Tu pedido volvió a pendiente.',
-};
-async function notifyCustomer(orderId, text) {
-  const conv = (await db.run('SELECT id FROM conversations WHERE order_id=?', [orderId]))[0];
-  if (conv) await db.run(
-    'INSERT INTO messages (conversation_id,sender,text,created) VALUES (?,?,?,?)',
-    [conv.id, 'panaderia', text, now()]);
-}
+// El cliente NO recibe mensajes de estado del pedido (en espera,
+ // horneando, listo, saliendo/entregado). Solo respuestas manuales.
+const STATUS_TEXT_RE = /tu pedido (ya se está horneando|está listo|fue entregado|volvió a pendiente)|en espera|está horneando|saliendo/i;
+const isStatusText = t => STATUS_TEXT_RE.test(String(t || ''));
 
 app.patch('/api/orders/:id', auth, wrap(async (req, res) => {
   const { status, payment } = req.body || {};
@@ -760,7 +758,6 @@ app.patch('/api/orders/:id', auth, wrap(async (req, res) => {
   let warnings = [];
   if (status && status !== order.status) {
     await db.run('UPDATE orders SET status=? WHERE id=?', [status, id]);
-    if (STATUS_MSG[status]) await notifyCustomer(id, STATUS_MSG[status]);
     if (status === 'entregado' && !order.stock_deducted)
       warnings = await deductIngredients(order);
   }
@@ -870,8 +867,9 @@ app.get('/api/conversations', auth, wrap(async (req, res) => {
   const convs = await db.run(
     'SELECT * FROM conversations WHERE bakery_id=? ORDER BY created DESC', [req.bakeryId]);
   for (const c of convs)
-    c.messages = await db.run(
-      'SELECT * FROM messages WHERE conversation_id=? ORDER BY id', [c.id]);
+    c.messages = (await db.run(
+      'SELECT * FROM messages WHERE conversation_id=? ORDER BY id', [c.id]))
+      .filter(m => !(m.sender === 'panaderia' && isStatusText(m.text)));
   res.json({ conversations: convs });
 }));
 
@@ -983,18 +981,18 @@ app.post('/api/public/:slug/order', wrap(async (req, res) => {
   res.json({ ok: true, order_id: orderId, total, total_bs: total * rate, rate, token });
 }));
 
-// El cliente consulta el estado de su pedido y los mensajes de la
-// panadería con su token (alertas en su chat mientras lo tenga abierto).
+// El cliente solo consulta respuestas manuales de la panadería con su
+// token. No se expone ni se muestra ningún estado del pedido.
 app.get('/api/order-status', wrap(async (req, res) => {
   const token = String(req.query.token || '');
   if (!token) return res.status(400).json({ error: 'Falta token' });
   const order = (await db.run(
-    'SELECT id,status,payment,total,customer_name FROM orders WHERE token=?', [token]))[0];
+    'SELECT id,payment,total,customer_name FROM orders WHERE token=?', [token]))[0];
   if (!order) return res.status(404).json({ error: 'Pedido no encontrado' });
   const conv = (await db.run('SELECT id FROM conversations WHERE order_id=?', [order.id]))[0];
-  const messages = conv ? await db.run(
+  const messages = conv ? (await db.run(
     "SELECT id,sender,text,created FROM messages WHERE conversation_id=? AND sender='panaderia' ORDER BY id",
-    [conv.id]) : [];
+    [conv.id])).filter(m => !isStatusText(m.text)) : [];
   res.json({ order, messages });
 }));
 

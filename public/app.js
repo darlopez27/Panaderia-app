@@ -348,7 +348,6 @@ async function customerChat(slug) {
       });
       say(`🎉 ¡Pedido guardado! Número #${r.order_id}, total ${money(r.total)}. ` +
           `La panadería ya lo tiene en su aplicación. ¡Gracias!`);
-      say('Déjame este chat abierto y te aviso aquí cuando tu pedido avance: horneando, listo y entregado. 🔔');
       controls.innerHTML = '<button class="btn block" onclick="location.reload()">Hacer otro pedido</button>';
       watchOrder(r.token);
     } catch (e) {
@@ -356,11 +355,11 @@ async function customerChat(slug) {
       chips([['Reintentar', confirm]]);
     }
   }
-  // Avisos al cliente mientras tenga el chat abierto: cambio de estado
-  // o respuesta de la panadería => mensaje + sonido + aviso visual.
+  // Solo respuestas manuales de la panadería. Sin estados del pedido:
+  // Ningún aviso automático de avance para el cliente.
   function watchOrder(token) {
     if (!token) return;
-    let lastStatus = 'pendiente', lastMsgId = 0;
+    let lastMsgId = 0;
     setInterval(async () => {
       try {
         const d = await api('/api/order-status?token=' + encodeURIComponent(token));
@@ -372,7 +371,6 @@ async function customerChat(slug) {
             notify('🔔 ' + bakery.name, m.text);
           }
         }
-        if (d.order.status !== lastStatus) lastStatus = d.order.status;
       } catch {}
     }, 12000);
   }
@@ -410,7 +408,8 @@ async function adminApp() {
   pollAlerts();
   setInterval(pollAlerts, 12000);
   const tabs = [['hoy', '🏠', 'Hoy'], ['pedidos', '🧾', 'Pedidos'],
-    ['chat', '💬', 'Chat'], ['inventario', '📦', 'Inventario'],
+    ['chat', '💬', 'Chat'], ['productos', '🥐', 'Productos'],
+    ['fichas', '🧾', 'Fichas'], ['ingredientes', '🧂', 'Ingredientes'],
     ['costos', '💰', 'Costos'], ['clientes', '👥', 'Clientes'],
     ['ajustes', '⚙️', 'Ajustes']];
   function shell(content) {
@@ -432,7 +431,9 @@ async function adminApp() {
       if (tab === 'hoy') await viewHoy();
       else if (tab === 'pedidos') await viewPedidos();
       else if (tab === 'chat') await viewChat();
-      else if (tab === 'inventario') await viewInventario();
+      else if (tab === 'productos') await viewProductos();
+      else if (tab === 'fichas') await viewFichas();
+      else if (tab === 'ingredientes') await viewIngredientes();
       else if (tab === 'costos') await viewCostos();
       else if (tab === 'clientes') await viewClientes();
       else viewAjustes();
@@ -518,7 +519,7 @@ async function adminApp() {
       if (r.warnings && r.warnings.length)
         banner('⚠️ ' + r.warnings.join(' · '));
       else if (b.dataset.to === 'entregado')
-        banner('✅ Entregado. Ingredientes descontados del inventario.');
+        banner('✅ Entregado. Ingredientes descontados de Ingredientes.');
       render();
     });
     document.querySelectorAll('[data-pay]').forEach(b => b.onclick = async () => {
@@ -607,23 +608,27 @@ async function adminApp() {
     });
   }
 
-  async function viewInventario() {
-    const { products, categories = [] } = await api('/api/products');
-    shell(`<h2>📦 Inventario</h2>
-      <div class="card"><h3 id="p-title">Agregar elaborado, vívere o ingrediente</h3>
+  async function viewProductos() {
+    const data = await api('/api/products');
+    const products = data.sellable || data.products.filter(p =>
+      p.kind === 'producto' || p.kind === 'vivere');
+    shell(`<h2>🥐 Productos vendibles</h2>
+      <div class="card"><p class="muted">Aquí va <b>solo lo que se vende al cliente</b>:
+      elaborados (pan francés, campesino, canilla, gallego, dulces…) y víveres de reventa.
+      La levadura, la harina, el aceite y el azúcar <b>no se venden</b>: van en la pestaña
+      <b>🧂 Ingredientes</b>. La receta de cada pan va en <b>🧾 Fichas</b>, una por producto.</p></div>
+      <div class="card"><h3 id="p-title">Agregar producto vendible</h3>
       <label>Nombre</label><input id="p-name" placeholder="Ej. Cachito de jamón / Refresco 2L / Harina">
       <div class="grid2"><div><label>Tipo</label><select id="p-kind">
-        <option value="producto">🥐 Elaborado (con receta: pan, dulces, galletas, pan de jamón, cachitos…)</option>
-        <option value="vivere">🛒 Vívere / reventa (refresco, atún, helado, harina PAN, mayonesa…)</option>
-        <option value="preelaborado">🍯 Pre-elaborado (masa, relleno, sub-receta…)</option>
-        <option value="ingrediente">🧂 Ingrediente (harina, azúcar, sal, agua…)</option></select></div>
+        <option value="producto">🥐 Elaborado vendible (pan francés, campesino, canilla, gallego, dulces…)</option>
+        <option value="vivere">🛒 Vívere / reventa (refresco, atún, helado, harina PAN, mayonesa…)</option></select></div>
       <div><label>Unidad</label><input id="p-unit" value="unidad" placeholder="unidad, kg, litro…"></div></div>
       <div class="grid2"><div id="p-cost-wrap"><label id="p-cost-label">Costo por unidad $</label>
       <input id="p-cost" type="number" step="0.01" value="0">
       <p class="muted" id="p-cost-help"></p></div>
       <div id="p-recipe-note" class="card" hidden><b>🧾 El costo sale de la receta</b>
       <p class="muted">No pongas costo aquí: primero guarda el producto y luego agrega
-      cada ingrediente con su cantidad en Costos. Ahí se calcula el costo por unidad
+      cada ingrediente con su cantidad en Fichas. Ahí se calcula el costo por unidad
       y el precio de venta sugerido.</p></div>
       <div><label id="p-price-label">Precio de venta $</label><input id="p-price" type="number" step="0.01" value="0">
       <p class="muted" id="p-price-help"></p>
@@ -651,7 +656,7 @@ async function adminApp() {
       <p class="muted" id="p-pack-help">Si llenas la presentación, el precio unitario se calcula solo: precio de la presentación ÷ cantidad.</p>
       <button class="btn block" id="p-add">Agregar</button>
       <button class="btn ghost block" id="p-cancel" hidden>Cancelar edición</button></div>` +
-      `<div class="card"><label>Buscar en el inventario</label>
+      `<div class="card"><label>Buscar en productos vendibles</label>
         <input id="inv-search" placeholder="Nombre, categoría o proveedor…" value="${esc(invSearch)}">
         <div class="menu-grid admin-menu">
           <button class="menu-card ${!invCat ? 'on' : ''}" data-inv-cat="">
@@ -676,12 +681,6 @@ async function adminApp() {
           .sort((a, b) => (MENU_CATEGORIES.indexOf(a) < 0 ? 99 : MENU_CATEGORIES.indexOf(a)) -
                           (MENU_CATEGORIES.indexOf(b) < 0 ? 99 : MENU_CATEGORIES.indexOf(b))))
           groups.push([c, sellable.filter(p => (p.menu_category || 'Panadería') === c)]);
-        if (!invCat) {
-          groups.push(['🍯 Pre-elaborados (sub-recetas)',
-            products.filter(p => p.kind === 'preelaborado' && match(p))]);
-          groups.push(['🧂 Ingredientes',
-            products.filter(p => p.kind === 'ingrediente' && match(p))]);
-        }
         return groups;
       })().map(([title, list]) => {
         if (!list.length) return '';
@@ -712,7 +711,7 @@ async function adminApp() {
         ${p.kind === 'vivere' && p.pack_qty > 0 ? `Ganancia por bulto: <b>${money(p.profit_bulto)}</b> · ` : ''}
         ${p.price > 0 ? `Precio: ${money(p.price)}` : ''}</p>
         <div class="row"><span class="muted">Administrar</span><span>
-          ${p.kind === 'producto' ? `<button class="btn small" data-go-recipe="${p.id}">🧾 ${p.recipe ? 'Ver receta y precio' : 'Agregar receta ahora'}</button>` : ''}
+          ${p.kind === 'producto' ? `<button class="btn small" data-go-recipe="${p.id}">🧾 ${p.recipe ? 'Ver ficha y precio' : 'Agregar ficha ahora'}</button>` : ''}
           <button class="btn ghost small" data-edit-prod="${p.id}">✏️ Editar</button>
           <button class="btn ghost small danger" data-del="${p.id}">🗑 Eliminar</button>
         </span></div></div>`).join('');
@@ -720,7 +719,7 @@ async function adminApp() {
     // Etiquetas según el tipo elegido + ganancia automática del vívere
     const kindHelp = () => {
       const k = $('#p-kind').value;
-      const esElaborado = k === 'producto' || k === 'preelaborado';
+      const esElaborado = k === 'producto';
       $('#p-cost-wrap').hidden = esElaborado;
       $('#p-recipe-note').hidden = !esElaborado;
       $('#p-price-label').textContent = k === 'producto'
@@ -740,11 +739,9 @@ async function adminApp() {
         ? 'Precio de compra al proveedor $' : 'Costo por unidad $';
       $('#p-cost-help').textContent = k === 'vivere'
         ? 'Lo que le pagas al proveedor por cada unidad. La ganancia y el margen se calculan solos.'
-        : k === 'ingrediente'
-        ? 'Lo que cuesta 1 kg / 1 litro / 1 unidad del ingrediente.'
-        : 'El costo sale de la receta en Costos.';
+        : 'El costo sale de su ficha técnica en Fichas.';
       const cost = esElaborado ? 0 : Number($('#p-cost').value) || 0, price = Number($('#p-price').value) || 0;
-      $('#p-gain').innerHTML = (k !== 'ingrediente' && !esElaborado && price > 0)
+      $('#p-gain').innerHTML = (!esElaborado && price > 0)
         ? (price <= cost
           ? '<b class="err">⚠️ PÉRDIDA: vendes por debajo del costo</b>'
           : `Ganancia <b class="ok">${money(price - cost)}</b> por unidad · Margen ${Math.round((price - cost) / price * 100)}%`)
@@ -783,7 +780,7 @@ async function adminApp() {
     let editingId = null;
     const form = () => ({
       name: $('#p-name').value, kind: $('#p-kind').value, unit: $('#p-unit').value,
-      cost: ($('#p-kind').value === 'producto' || $('#p-kind').value === 'preelaborado') ? 0 : $('#p-cost').value, price: $('#p-price').value,
+      cost: $('#p-kind').value === 'producto' ? 0 : $('#p-cost').value, price: $('#p-price').value,
       stock: $('#p-stock').value, min_stock: $('#p-min').value,
       category: $('#p-category').value, supplier: $('#p-supplier').value,
       pack_qty: $('#p-pack-qty').value, pack_unit: $('#p-pack-unit').value,
@@ -797,10 +794,10 @@ async function adminApp() {
         render();
       } else {
         const r = await api('/api/products', { method: 'POST', body: f });
-        if (f.kind === 'producto' || f.kind === 'preelaborado') {
+        if (f.kind === 'producto') {
           openRecipeId = r.id;
-          tab = 'costos';
-          banner('✅ Guardado. Ahora agrega la receta: ingredientes y cantidades');
+          tab = 'fichas';
+          banner('✅ Guardado. Ahora completa su ficha: ingredientes y cantidades');
           render();
         } else {
           banner('✅ Agregado');
@@ -810,7 +807,7 @@ async function adminApp() {
     };
     document.querySelectorAll('[data-go-recipe]').forEach(b => b.onclick = () => {
       openRecipeId = Number(b.dataset.goRecipe);
-      tab = 'costos';
+      tab = 'fichas';
       render();
     });
     $('#p-cancel').onclick = () => render();
@@ -846,15 +843,145 @@ async function adminApp() {
     });
   }
 
-  async function viewCostos() {
+
+  // ===== INGREDIENTES: mapa de compras. NO se venden al cliente. =====
+  async function viewIngredientes() {
+    const data = await api('/api/products');
+    const ingredients = data.ingredients || data.products.filter(p => p.kind === 'ingrediente');
+    shell(`<h2>🧂 Ingredientes — mapa de compras</h2>
+      <div class="card"><p class="muted"><b>Estos no se venden.</b> Levadura, harina de trigo
+      panadera, aceite, azúcar, sal, agua… son materia prima para elaborar. Se cargan
+      <b>una sola vez</b> aquí y se usan en la ficha de cada pan (francés, campesino,
+      canilla, gallego…), cada uno con sus cantidades y variantes. Nunca salen en el
+      menú del cliente ni en Productos vendibles.</p></div>
+      <div class="card"><h3 id="i-title">Agregar ingrediente</h3>
+      <label>Nombre</label><input id="i-name" placeholder="Ej. Harina de trigo panadera / Levadura / Aceite / Azúcar">
+      <div class="grid2"><div><label>Unidad de uso</label>
+      <select id="i-unit"><option value="kg">kg</option><option value="g">g</option>
+      <option value="litro">litro</option><option value="unidad">unidad</option></select></div>
+      <div><label>Categoría</label><input id="i-category" list="icat-list" placeholder="Ej. Granos y cereales">
+      <datalist id="icat-list">${CATEGORY_SUGGESTIONS.map(c => `<option value="${c}">`).join('')}</datalist></div></div>
+      <div class="grid2"><div><label>Proveedor</label><input id="i-supplier" placeholder="Nombre del proveedor"></div>
+      <div><label>Costo por kg / g / litro / unidad $</label>
+      <input id="i-cost" type="number" step="0.0001" min="0" value="0"></div></div>
+      <h3>Presentación que compras</h3>
+      <div class="grid2"><div><label>Cantidad de la presentación</label>
+      <input id="i-pack-qty" type="number" step="0.001" min="0" value="0" placeholder="Ej. 25 (saco de 25 kg)"></div>
+      <div><label>Unidad de compra</label><select id="i-pack-unit">
+      <option value="">—</option><option value="kg">kg</option><option value="g">g</option>
+      <option value="litro">litro</option><option value="unidad">unidad</option></select></div></div>
+      <div class="grid2"><div><label>Precio de compra de la presentación $</label>
+      <input id="i-pack-price" type="number" step="0.01" min="0" value="0"></div>
+      <div><label>% pérdida al limpiar/preparar (rendimiento)</label>
+      <input id="i-loss" type="number" step="0.1" min="0" max="95" value="0"></div></div>
+      <p class="muted" id="i-pack-help">Si llenas la presentación, el precio unitario se calcula solo: precio ÷ cantidad.</p>
+      <div class="grid2"><div><label>Stock</label><input id="i-stock" type="number" step="0.1" value="0"></div>
+      <div><label>Mínimo</label><input id="i-min" type="number" step="0.1" value="0"></div></div>
+      <button class="btn block" id="i-add">Agregar ingrediente</button>
+      <button class="btn ghost block" id="i-cancel" hidden>Cancelar edición</button></div>` +
+      (ingredients.length ? ingredients.map(p => `<div class="card">
+        <div class="row"><span><b>🧂 ${esc(p.name)}</b>
+        <span class="badge">No se vende</span>
+        ${p.stock <= p.min_stock ? '<span class="badge b-low">Stock bajo</span>' : ''}</span>
+        <span><button class="btn ghost small" data-i-adj="${p.id}" data-d="-1">−</button>
+        <b> ${Number(p.stock).toFixed(2).replace(/\.?0+$/, '')} ${esc(p.unit)} </b>
+        <button class="btn ghost small" data-i-adj="${p.id}" data-d="1">+</button></span></div>
+        <p class="muted">${p.category ? '🏷️ ' + esc(p.category) + ' · ' : ''}${p.supplier ? 'Proveedor: ' + esc(p.supplier) + ' · ' : ''}
+        Precio unitario: <b>${money(p.unit_cost)}/${esc(p.unit)}</b>
+        ${p.pack_qty > 0 ? ` · Presentación: ${p.pack_qty} ${esc(p.pack_unit || p.unit)} por ${money(p.pack_price)}` : ''}
+        ${p.loss_pct > 0 ? ` · Rendimiento ${Math.round(p.factor_rendimiento * 100)}% (pérdida ${p.loss_pct}%) → precio final utilizable <b>${money(p.usable_cost)}/${esc(p.unit)}</b>` : ''}
+        · Mínimo ${p.min_stock} ${esc(p.unit)}</p>
+        <div class="row"><span class="muted">Administrar</span><span>
+          <button class="btn ghost small" data-i-edit="${p.id}">✏️ Editar</button>
+          <button class="btn ghost small danger" data-i-del="${p.id}">🗑 Eliminar</button>
+        </span></div></div>`).join('')
+      : '<div class="card muted">Todavía no hay ingredientes. Carga primero la harina, la levadura, la sal, el azúcar, el aceite… una sola vez.</div>'));
+    const packHelp = () => {
+      const qty = Number($('#i-pack-qty').value) || 0;
+      const pp = Number($('#i-pack-price').value) || 0;
+      const loss = Math.min(95, Math.max(0, Number($('#i-loss').value) || 0));
+      $('#i-pack-help').innerHTML = qty > 0 && pp > 0
+        ? `Precio unitario automático: <b>${money(pp / qty)}</b>` +
+          (loss > 0 ? ` · con ${loss}% de pérdida, precio final utilizable: <b>${money((pp / qty) / (1 - loss / 100))}</b>` : '')
+        : 'Si llenas la presentación, el precio unitario se calcula solo: precio ÷ cantidad.';
+    };
+    ['i-pack-qty','i-pack-price','i-loss'].forEach(id => $('#' + id).oninput = packHelp);
+    let editingId = null;
+    $('#i-add').onclick = async () => {
+      const body = { name: $('#i-name').value, kind: 'ingrediente',
+        unit: $('#i-unit').value, category: $('#i-category').value,
+        supplier: $('#i-supplier').value, cost: Number($('#i-cost').value) || 0,
+        price: 0, pack_qty: Number($('#i-pack-qty').value) || 0,
+        pack_unit: $('#i-pack-unit').value,
+        pack_price: Number($('#i-pack-price').value) || 0,
+        loss_pct: Number($('#i-loss').value) || 0,
+        stock: Number($('#i-stock').value) || 0,
+        min_stock: Number($('#i-min').value) || 0 };
+      if (!body.name.trim()) return banner('Escribe el nombre del ingrediente');
+      if (editingId) await api('/api/products/' + editingId, { method: 'PUT', body });
+      else await api('/api/products', { method: 'POST', body });
+      banner(editingId ? '✅ Ingrediente actualizado' : '✅ Ingrediente agregado');
+      render();
+    };
+    $('#i-cancel').onclick = () => render();
+    document.querySelectorAll('[data-i-edit]').forEach(b => b.onclick = () => {
+      const p = ingredients.find(x => x.id == b.dataset.iEdit);
+      editingId = p.id;
+      $('#i-title').textContent = '✏️ Editando ingrediente: ' + p.name;
+      $('#i-name').value = p.name; $('#i-unit').value = p.unit;
+      $('#i-category').value = p.category || ''; $('#i-supplier').value = p.supplier || '';
+      $('#i-cost').value = p.cost; $('#i-pack-qty').value = p.pack_qty || 0;
+      $('#i-pack-unit').value = p.pack_unit || ''; $('#i-pack-price').value = p.pack_price || 0;
+      $('#i-loss').value = p.loss_pct || 0; $('#i-stock').value = p.stock;
+      $('#i-min').value = p.min_stock;
+      $('#i-add').textContent = 'Guardar cambios'; $('#i-cancel').hidden = false;
+      packHelp(); window.scrollTo(0, 0);
+    });
+    document.querySelectorAll('[data-i-adj]').forEach(b => b.onclick = async () => {
+      await api(`/api/products/${b.dataset.iAdj}/adjust`,
+        { method: 'POST', body: { delta: Number(b.dataset.d) } });
+      render();
+    });
+    document.querySelectorAll('[data-i-del]').forEach(b => b.onclick = async () => {
+      if (confirm('¿Eliminar este ingrediente para siempre?')) {
+        await api('/api/products/' + b.dataset.iDel, { method: 'DELETE' }); render();
+      }
+    });
+  }
+
+  async function viewFichas() { return viewCostosFichas('fichas'); }
+  async function viewCostos() { return viewCostosFichas('costos'); }
+  async function viewCostosFichas(mode) {
     const { products: allProducts, viveres: allViveres = [], preelaborados = [],
             ingredients, summary = {}, categories = [], overhead = {} } =
       await api('/api/costs');
     const products = allProducts.filter(p => !costosCat || p.category === costosCat);
     const viveres = allViveres.filter(p => !costosCat || p.category === costosCat);
     const preList = preelaborados.filter(p => !costosCat || p.category === costosCat);
-    shell('<h2>💰 Costos y precios</h2>' +
-      `<div class="grid2">
+    const esFichas = mode === 'fichas';
+    shell((esFichas
+      ? `<h2>🧾 Fichas técnicas</h2>
+        <div class="card"><p class="muted">Cada producto tiene <b>su ficha individual</b>:
+        pan francés, pan campesino, pan canilla, pan gallego… En su ficha se incorporan
+        todos sus ingredientes con cantidad y precio, se saca el costo de producción de
+        cada uno, el subtotal, la pérdida, la cantidad producida, el costo total y el
+        costo por unidad. Después de esos cálculos sale el precio de venta.
+        Los ingredientes se cargan una vez en <b>🧂 Ingredientes</b> y se reutilizan.</p>
+        <h3>Crear producto y su ficha</h3>
+        <label>Nombre</label><input id="f-name" placeholder="Ej. Pan francés / Pan campesino / Masa de cachito">
+        <div class="grid2"><div><label>Tipo</label><select id="f-kind">
+          <option value="producto">🥐 Producto final vendible</option>
+          <option value="preelaborado">🍯 Pre-elaborado (masa, relleno, sub-receta)</option></select></div>
+        <div><label>Categoría</label><input id="f-category" list="fcat-list" placeholder="Panadería">
+        <datalist id="fcat-list">${MENU_CATEGORIES.map(c => `<option value="${c}">`).join('')}</datalist></div></div>
+        <div class="grid2"><div><label>Unidad</label><input id="f-unit" value="unidad"></div>
+        <div><label>Stock</label><input id="f-stock" type="number" step="0.1" value="0"></div></div>
+        <button class="btn block" id="f-add">Crear y abrir su ficha</button></div>`
+      : '<h2>💰 Costos y rentabilidad</h2>' +
+        '<div class="card"><p class="muted">Resumen del negocio: costos fijos, semáforo, ' +
+        'margen promedio y rentabilidad de víveres. Las recetas individuales van en ' +
+        '<b>🧾 Fichas</b> y la materia prima en <b>🧂 Ingredientes</b>.</p></div>') +
+      (esFichas ? '' : `<div class="grid2">
         <div class="card"><div class="muted">Ganancia si vendes todo el stock de víveres</div>
         <div class="big">${money(summary.viveres_stock_profit)}</div></div>
         <div class="card"><div class="muted">Productos en pérdida</div>
@@ -865,8 +992,8 @@ async function adminApp() {
         <p>🟢 ${summary.semaforo?.verde || 0} &nbsp; 🟡 ${summary.semaforo?.amarillo || 0}
         &nbsp; 🔴 ${summary.semaforo?.rojo || 0}</p>
         <p class="muted">🟢 margen 30% o más · 🟡 10% a 29% · 🔴 menos de 10% o pérdida</p></div>
-      </div>` +
-      `<div class="card overhead-card"><h3>🏭 Costos fijos del mes (gastos del negocio)</h3>
+      </div>`) +
+      (esFichas ? '' : `<div class="card overhead-card"><h3>🏭 Costos fijos del mes (gastos del negocio)</h3>
         <p class="muted">Agua, gas, luz, salarios, punto de venta, internet y alquiler
         se reparten entre las unidades elaboradas del mes y se suman al costo de cada
         producto, para que el precio de venta cubra todo y no haya pérdidas.</p>
@@ -887,17 +1014,17 @@ async function adminApp() {
         <p class="muted">Total fijo del mes: <b>${money(overhead.monthly_total)}</b> ·
         por unidad elaborada: <b>${money(overhead.per_unit)}</b>
         ${overhead.unidades_mes ? `(${money(overhead.monthly_total)} ÷ ${overhead.unidades_mes} unidades)` : '— pon las unidades del mes para repartirlo'}</p>
-        <button class="btn block" id="oh-save">Guardar costos fijos y recalcular</button></div>` +
+        <button class="btn block" id="oh-save">Guardar costos fijos y recalcular</button></div>`) +
       (categories.length ? `<div class="card"><label>Filtrar por categoría</label>
         <select id="costos-cat"><option value="">Todas las categorías</option>
         ${categories.map(c => `<option value="${esc(c)}" ${costosCat === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
         </select></div>` : '') +
-      '<h2>🥐 Elaborados (con receta)</h2>' +
+      (esFichas ? '<h2>🥐 Ficha de cada elaborado</h2>' : '<h2>🥐 Rentabilidad de elaborados</h2>') +
       '<div class="card"><p class="muted">Sirve para <b>todo lo elaborado</b>: pan, dulces, ' +
       'galletas, pan de jamón, cachitos… El costo real sale de la <b>receta</b>: ' +
       'ingredientes de la tanda (harina, azúcar, sal, agua…) + gas/luz, empaque y mano de obra, ' +
       'dividido entre las unidades que salen, descontando la merma. Los ingredientes se ' +
-      'incorporan manualmente en Inventario y los cálculos son automáticos. Si cambia el ' +
+      'cargan una vez en Ingredientes y los cálculos son automáticos. Si cambia el ' +
       'precio de un ingrediente, el costo se recalcula solo. Si el precio de venta no cubre ' +
       'el costo, sale <b>⚠️ PÉRDIDA</b> en rojo.</p></div>' +
       (products.length ? products.map(p => {
@@ -914,9 +1041,12 @@ async function adminApp() {
         ${p.recipe.items.map(i => `<div class="row"><span>${esc(i.name)}
           <span class="muted">${money(i.unit_cost)}/${esc(i.unit)} × ${i.qty} ${esc(i.unit)}</span></span>
           <span>${money(i.line_cost)} <span class="muted">CMV ${Math.round(i.cmv_pct || 0)}%</span></span></div>`).join('')}
-        <div class="row"><span>Sub-total materia prima</span><span>${money(d.ingredient_cost_batch)}</span></div>
+        <div class="row"><span>Sub-total</span><span>${money(d.ingredient_cost_batch)}</span></div>
         <div class="row"><span>Extras (gas/luz, empaque, mano de obra)</span><span>${money(d.extras_batch)}</span></div>
-        <div class="row"><span>Costo total de la tanda</span><b>${money(d.batch_cost)}</b></div>`
+        <div class="row"><span>Pérdida / merma</span><span>${d.waste_pct}%</span></div>
+        <div class="row"><span>Cantidad producida</span><span>${d.yield_units} unidades · vendibles ${d.sellable_units.toFixed(1)}</span></div>
+        <div class="row"><span>Costo total</span><b>${money(d.batch_cost)}</b></div>
+        <div class="row"><span>Costo por unidad</span><b>${money(d.direct_cost_unit)}</b></div>`
         : '<p class="muted">Sin receta todavía. Agrega cada ingrediente con su cantidad para calcular el costo por unidad y después el precio de venta.</p>'}
         <div class="row"><span>Costo directo (ingredientes + extras)</span><span>${money(p.direct_cost)}</span></div>
         <div class="row"><span>Costos fijos asignados (agua, gas, luz, salarios, punto de venta, internet…)</span><span>${money(p.overhead_cost_unit)}</span></div>
@@ -939,8 +1069,8 @@ async function adminApp() {
         </span></div>
         <div id="recipe-${p.id}"></div>
       </div>`;
-    }).join('') : '<div class="card muted">Agrega elaborados en Inventario y los ingredientes con su costo por kg/litro.</div>') +
-      '<h2>🍯 Pre-elaborados (sub-recetas)</h2>' +
+    }).join('') : '<div class="card muted">Crea el producto arriba y carga sus ingredientes en Ingredientes.</div>') +
+      (!esFichas ? '' : '<h2>🍯 Pre-elaborados (sub-recetas)</h2>' +
       '<div class="card"><p class="muted">Preparaciones base (masa, relleno…) con su propia ' +
       'receta. Se usan como ingrediente en el producto final y su costo se suma solo.</p></div>' +
       (preList.length ? preList.map(p => `<div class="card">
@@ -951,6 +1081,9 @@ async function adminApp() {
           <span class="muted">${i.qty} ${esc(i.unit)} × ${money(i.unit_cost)}</span></span>
           <span>${money(i.line_cost)}</span></div>`).join('')}`
         : '<p class="muted">Sin receta todavía.</p>'}
+        ${p.cost_detail ? `<div class="row"><span>Sub-total</span><span>${money(p.cost_detail.ingredient_cost_batch)}</span></div>
+        <div class="row"><span>Pérdida / merma</span><span>${p.cost_detail.waste_pct}%</span></div>
+        <div class="row"><span>Costo total</span><b>${money(p.cost_detail.batch_cost)}</b></div>` : ''}
         <div class="row"><span>Cantidad producida</span><span>${p.cost_detail ? p.cost_detail.yield_units : '—'} ${esc(p.unit)}</span></div>
         <div class="row"><span>Costo por unidad (${esc(p.unit)})</span><b>${money(p.real_cost)}</b></div>
         ${p.description ? `<p class="muted"><b>Descripción / sub-receta:</b><br>${esc(p.description).replace(/\n/g, '<br>')}</p>` : ''}
@@ -961,11 +1094,11 @@ async function adminApp() {
         </span></div>
         <div id="recipe-${p.id}"></div>
       </div>`).join('')
-      : '<div class="card muted">Todavía no hay pre-elaborados. Agrégalos en Inventario como tipo «Pre-elaborado».</div>') +
-      '<h2>🛒 Víveres (reventa)</h2>' +
+      : '<div class="card muted">Todavía no hay pre-elaborados. Créalos arriba como «Pre-elaborado».</div>')) +
+      (esFichas ? '' : '<h2>🛒 Víveres (reventa)</h2>' +
       '<div class="card"><p class="muted">Lo que compras a un proveedor y revendes: refresco, ' +
       'harinas, atún, helado, mantequilla, harina PAN, harina de trigo, mayonesa… Pones el ' +
-      '<b>precio de compra al proveedor</b> y el <b>precio de venta</b> en Inventario, y la ' +
+      '<b>precio de compra al proveedor</b> y el <b>precio de venta</b> en Productos, y la ' +
       'ganancia por unidad y el margen se calculan solos.</p></div>' +
       (viveres.length ? viveres.map(p => `<div class="card ${p.loss ? 'loss-card' : ''}">
         <div class="row"><b>🛒 ${esc(p.name)}</b>
@@ -987,11 +1120,23 @@ async function adminApp() {
           <b class="${p.stock_profit < 0 ? 'err' : 'ok'}">${money(p.stock_profit)}</b></div>
         <p class="muted">Precio sugerido: margen 30% → ${money(p.suggested[30])} ·
         40% → ${money(p.suggested[40])} · 50% → ${money(p.suggested[50])}</p>
-        <div class="row"><span class="muted">Editar compra, venta o stock en Inventario</span><span>
+        <div class="row"><span class="muted">Editar compra, venta o stock en Productos</span><span>
           <button class="btn ghost small danger" data-del-vivere="${p.id}">🗑 Eliminar</button>
         </span></div>
       </div>`).join('')
-      : '<div class="card muted">Todavía no hay víveres. Agrégalos en Inventario como tipo «Vívere / reventa».</div>'));
+      : '<div class="card muted">Todavía no hay víveres. Agrégalos en Productos como «Vívere / reventa».</div>')));
+    const fAdd = $('#f-add');
+    if (fAdd) fAdd.onclick = async () => {
+      const name = $('#f-name').value.trim();
+      if (!name) return banner('Escribe el nombre del producto');
+      const r = await api('/api/products', { method: 'POST', body: {
+        name, kind: $('#f-kind').value, category: $('#f-category').value || 'Panadería',
+        unit: $('#f-unit').value || 'unidad', cost: 0, price: 0,
+        stock: Number($('#f-stock').value) || 0, min_stock: 0 } });
+      openRecipeId = r.id;
+      banner('✅ Creado. Ahora completa su ficha individual');
+      render();
+    };
     const costosCatSel = $('#costos-cat');
     if (costosCatSel) costosCatSel.onchange = () => { costosCat = costosCatSel.value; render(); };
     const ohSave = $('#oh-save');
@@ -1029,7 +1174,7 @@ async function adminApp() {
       const recipeIngredients = [...ingredients,
         ...preelaborados.filter(x => x.id !== p.id)];
       const quickAdd = `
-        <div class="card"><h4>➕ Agregar ingrediente que falta</h4>
+        <div class="card"><h4>➕ Agregar ingrediente que falta (va a Ingredientes, no se vende)</h4>
         <div class="grid2">
           <div><label>Nombre</label><input id="qi-name-${p.id}" placeholder="Ej. Harina de trigo"></div>
           <div><label>Unidad</label><input id="qi-unit-${p.id}" value="kg" placeholder="kg, litro, unidad"></div>
@@ -1236,7 +1381,7 @@ function authScreen() {
     app.innerHTML = `<div class="wrap">
       <div style="text-align:center;padding:36px 0 8px"><div style="font-size:56px">🍞</div>
       <h1>Panadería Artesanal</h1>
-      <p class="muted">Pedidos, inventario, costos y clientes.<br>
+      <p class="muted">Productos, fichas, ingredientes, costos y clientes.<br>
       El chat atiende los pedidos de tus clientes.</p></div>
       <div class="card">
       ${mode === 'register' ? '<label>Nombre de la panadería</label><input id="a-name" placeholder="Ej. Panadería La Espiga">' : ''}
