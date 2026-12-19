@@ -95,6 +95,19 @@ async function initDb() {
       id ${S}, bakery_id INTEGER NOT NULL, product_id INTEGER NOT NULL,
       qty REAL NOT NULL, supplier TEXT DEFAULT '', cost REAL DEFAULT 0,
       date TEXT DEFAULT '', created TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS fichas (
+      id ${S}, bakery_id INTEGER NOT NULL, kind TEXT NOT NULL,
+      name TEXT NOT NULL, category TEXT DEFAULT '',
+      description TEXT DEFAULT '', perdida_pct REAL DEFAULT 0,
+      cantidad_producida REAL DEFAULT 1, unidad_producida TEXT DEFAULT 'unidad',
+      meta_cmv_pct REAL DEFAULT 0, precio_menu REAL DEFAULT 0,
+      created TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS ficha_items (
+      id ${S}, ficha_id INTEGER NOT NULL, source_type TEXT NOT NULL,
+      source_id INTEGER NOT NULL, qty REAL NOT NULL, unit TEXT DEFAULT '')`,
+    `CREATE TABLE IF NOT EXISTS opex (
+      id ${S}, bakery_id INTEGER NOT NULL, grupo TEXT NOT NULL,
+      concepto TEXT NOT NULL, monto REAL DEFAULT 0)`,
     `CREATE TABLE IF NOT EXISTS password_resets (
       id ${S}, bakery_id INTEGER NOT NULL, token_hash TEXT NOT NULL,
       expires_at TEXT NOT NULL, used INTEGER DEFAULT 0,
@@ -130,6 +143,10 @@ async function initDb() {
     // Ficha técnica de costeo: descripción del proceso y meta CMV
     "ALTER TABLE recipes ADD COLUMN description TEXT DEFAULT ''",
     'ALTER TABLE recipes ADD COLUMN target_cmv_pct REAL DEFAULT 0',
+    "ALTER TABLE products ADD COLUMN presentation TEXT DEFAULT ''",
+    'ALTER TABLE products ADD COLUMN uso_qty REAL DEFAULT 0',
+    'ALTER TABLE products ADD COLUMN perdida_qty REAL DEFAULT 0',
+    'ALTER TABLE bakeries ADD COLUMN opex_venta_neta REAL DEFAULT 1000',
   ]) { try { await db.run(alter); } catch {} }
 }
 
@@ -206,8 +223,17 @@ async function fetchRate() {
   } catch (e) { console.error('No se pudo actualizar la tasa BCV:', e.message); }
   return autoRate;
 }
+const caracasToday = () => new Intl.DateTimeFormat('en-CA',
+  { timeZone: 'America/Caracas' }).format(new Date());
 async function refreshRateIfStale() {
-  if (Date.now() - autoRate.updated_at > 6 * 3600e3) await fetchRate();
+  // La tasa se busca de nuevo cada hora y siempre al cambiar el día en
+  // Caracas: en fin de semana la tasa sigue siendo la vigente del
+  // viernes, pero la fecha mostrada avanza cada día.
+  const rateDay = autoRate.fecha
+    ? new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Caracas' })
+        .format(new Date(autoRate.fecha)) : '';
+  if (Date.now() - autoRate.updated_at > 3600e3 || rateDay !== caracasToday())
+    await fetchRate();
   return autoRate;
 }
 function effectiveRates(bakery) {
@@ -219,6 +245,10 @@ function effectiveRates(bakery) {
     bcv_manual: bakery ? (bakery.tasa_bcv || 0) : 0,
     variante_manual: bakery ? (bakery.tasa_variante || 0) : 0,
     fecha: autoRate.fecha, source: autoRate.source,
+    hoy: caracasToday(),
+    fecha_tasa: autoRate.fecha
+      ? new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Caracas' })
+          .format(new Date(autoRate.fecha)) : '',
   };
 }
 app.get('/api/rate', wrap(async (req, res) => {
@@ -502,6 +532,7 @@ async function enrichedProducts(bakeryId) {
       if (base > 0) p.price = Math.round(base * (1 + p.gain_pct / 100) * 100) / 100;
     }
     if (isInsumo(p)) p.price = 0;
+    p.presentation = p.presentation || '';
     p.price_bs = p.price * rates.tasa_bcv;
     p.low_stock = (+p.min_stock || 0) > 0 && (+p.stock || 0) <= +p.min_stock;
   }
@@ -524,8 +555,8 @@ function productFields(p, cur = {}) {
   const pick = (k, dflt) => p[k] === undefined ? (cur[k] ?? dflt) : p[k];
   const kind = validKind(pick('kind', 'producto'));
   let category = String(pick('category', '') || '').trim();
-  if (kind === 'ingrediente') category = '';
-  else if (!category) category = kind === 'vivere' ? 'Víveres' : 'Panadería';
+  if (kind !== 'ingrediente' && !category)
+    category = kind === 'vivere' ? 'Víveres' : 'Panadería';
   return {
     name: String(pick('name', '') || '').trim(), kind,
     unit: String(pick('unit', 'unidad') || 'unidad').trim(),
@@ -534,16 +565,25 @@ function productFields(p, cur = {}) {
     min_stock: Math.max(0, +pick('min_stock', 0) || 0),
     category,
     supplier: String(pick('supplier', '') || '').trim(),
+    presentation: kind === 'ingrediente' ? ''
+      : String(pick('presentation', '') || '').trim(),
+    pack_qty: Math.max(0, +pick('pack_qty', 0) || 0),
+    pack_unit: String(pick('pack_unit', '') || '').trim(),
+    pack_price: Math.max(0, +pick('pack_price', 0) || 0),
+    cost: Math.max(0, +pick('cost', 0) || 0),
+    uso_qty: Math.max(0, +pick('uso_qty', 0) || 0),
+    perdida_qty: Math.max(0, +pick('perdida_qty', 0) || 0),
   };
 }
 app.post('/api/products', auth, wrap(async (req, res) => {
   const p = productFields(req.body || {});
   if (!p.name) return res.status(400).json({ error: 'Falta el nombre' });
   const rows = await db.run(
-    `INSERT INTO products (bakery_id,name,kind,unit,price,stock,min_stock,category,supplier)
-     VALUES (?,?,?,?,?,?,?,?,?) RETURNING id`,
+    `INSERT INTO products (bakery_id,name,kind,unit,price,stock,min_stock,category,supplier,presentation,pack_qty,pack_unit,pack_price,cost,uso_qty,perdida_qty)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
     [req.bakeryId, p.name, p.kind, p.unit, p.price, p.stock, p.min_stock,
-     p.category, p.supplier]);
+     p.category, p.supplier, p.presentation, p.pack_qty, p.pack_unit,
+     p.pack_price, p.cost, p.uso_qty, p.perdida_qty]);
   res.json({ id: rows[0].id });
 }));
 app.put('/api/products/:id', auth, wrap(async (req, res) => {
@@ -554,9 +594,11 @@ app.put('/api/products/:id', auth, wrap(async (req, res) => {
   if (!p.name) return res.status(400).json({ error: 'Falta el nombre' });
   await db.run(
     `UPDATE products SET name=?,kind=?,unit=?,price=?,stock=?,min_stock=?,
-       category=?,supplier=? WHERE id=? AND bakery_id=?`,
+       category=?,supplier=?,presentation=?,pack_qty=?,pack_unit=?,
+       pack_price=?,cost=?,uso_qty=?,perdida_qty=? WHERE id=? AND bakery_id=?`,
     [p.name, p.kind, p.unit, p.price, p.stock, p.min_stock, p.category,
-     p.supplier, Number(req.params.id), req.bakeryId]);
+     p.supplier, p.presentation, p.pack_qty, p.pack_unit, p.pack_price,
+     p.cost, p.uso_qty, p.perdida_qty, Number(req.params.id), req.bakeryId]);
   res.json({ ok: true });
 }));
 app.post('/api/products/:id/adjust', auth, wrap(async (req, res) => {
@@ -625,6 +667,217 @@ app.delete('/api/insumos/compras/:id', auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// ---------- Inventario de Insumos: ficha técnica de costeo ----------
+// Misma estructura y fórmulas del archivo de fichas técnicas:
+// Mapa de compra · Preelaborado · Producto final · Índice de
+// productos · Gastos operativos.
+const MAPA_CATEGORIAS = ['LÁCTEOS Y HUEVOS', 'CARNES ROJAS Y BLANCAS',
+  'PESCADOS Y MARISCOS', 'FRUTAS Y VEGETALES', 'GRANOS Y CEREALES',
+  'ACEITES, GRASAS Y VINAGRES', 'ESPECIAS', 'SALSAS', 'AZÚCARES',
+  'PROCESADOS', 'PRE-ELABORADO', 'BEBIDAS NO ALCOHÓLICAS',
+  'BEBIDAS ALCOHÓLICAS', 'ENVASES Y DESECHABLES', 'LIMPIEZA Y SANITIZACIÓN'];
+const OPEX_GRUPOS = [
+  ['NÓMINA / SALARIOS', ['Dueños', 'Colaboradores', 'Bonos', 'Alimentación']],
+  ['ARRENDAMIENTO', ['Renta', 'Reparaciones', 'Condominio', 'Seguridad']],
+  ['SERVICIOS', ['Gas', 'Agua', 'Electricidad', 'Internet', 'Transporte',
+    'Sistema POS', 'Punto de venta']],
+  ['PRESTADORES DE SERVICIO', ['Guantes', 'Paños', 'Limpieza']],
+  ['IMPUESTOS / CARGOS', ['Permisos y solvencias', 'Otros impuestos']],
+  ['FINANCIEROS', ['Préstamo', 'Tarjeta de crédito', 'Crédito bancario']],
+  ['UTENSILIOS / DESECHABLES', ['Bandejas', 'Servilletas', 'Bolsa empaque',
+    'Aceite freír']],
+];
+// Mapa de compra: precio unitario = precio de compra / cantidad;
+// limpio = unidad de uso − pérdida; % pérdida = pérdida / unidad de
+// uso; precio final = precio unitario × (1 + % pérdida);
+// factor de rendimiento = 1 − % pérdida.
+function mapaCalc(p) {
+  const precioUnitario = (+p.pack_qty > 0 && +p.pack_price > 0)
+    ? p.pack_price / p.pack_qty : (+p.cost || 0);
+  const uso = +p.uso_qty || 0, perdida = +p.perdida_qty || 0;
+  const pctPerdida = uso > 0 ? perdida / uso : 0;
+  return { ...p, precio_unitario: precioUnitario, limpio: uso - perdida,
+    pct_perdida: pctPerdida,
+    precio_final: precioUnitario * (1 + pctPerdida),
+    factor: 1 - pctPerdida };
+}
+async function fichaData(bakeryId) {
+  const all = await enrichedProducts(bakeryId);
+  const mapa = all.filter(isInsumo).map(mapaCalc);
+  const fichas = await db.run(
+    'SELECT * FROM fichas WHERE bakery_id=? ORDER BY kind, name', [bakeryId]);
+  const items = fichas.length ? await db.run(
+    `SELECT fi.* FROM ficha_items fi JOIN fichas f ON f.id=fi.ficha_id
+     WHERE f.bakery_id=?`, [bakeryId]) : [];
+  const calc = {};
+  // Preelaborado: costo de producción = precio final × cantidad;
+  // subtotal, pérdida %, total, costo por unidad = total / producida.
+  for (const f of fichas.filter(x => x.kind === 'preelaborado')) {
+    const its = items.filter(i => i.ficha_id === f.id).map(i => {
+      const src = mapa.find(m => m.id === i.source_id);
+      const precio = src ? src.precio_final : 0;
+      return { ...i, nombre: src ? src.name : '(eliminado)',
+        precio_unitario: precio, costo: precio * (+i.qty || 0) };
+    });
+    const subtotal = its.reduce((s, i) => s + i.costo, 0);
+    const perdida = subtotal * ((+f.perdida_pct || 0) / 100);
+    const total = subtotal + perdida;
+    const cant = +f.cantidad_producida || 0;
+    calc[f.id] = { ...f, items: its, subtotal, perdida_monto: perdida,
+      total, costo_unidad: cant > 0 ? total / cant : 0 };
+  }
+  const opex = await opexData(bakeryId);
+  // Producto final: igual + meta CMV, precio sugerido = costo por
+  // unidad / meta, CMV actual, utilidad bruta, margen de
+  // contribución y semáforo (verde ≤35%, amarillo 36–39%, rojo ≥40%).
+  for (const f of fichas.filter(x => x.kind === 'final')) {
+    const its = items.filter(i => i.ficha_id === f.id).map(i => {
+      let nombre = '(eliminado)', precio = 0;
+      if (i.source_type === 'preelaborado' && calc[i.source_id]) {
+        nombre = calc[i.source_id].name;
+        precio = calc[i.source_id].costo_unidad;
+      } else {
+        const src = mapa.find(m => m.id === i.source_id);
+        if (src) { nombre = src.name; precio = src.precio_final; }
+      }
+      return { ...i, nombre, precio_unitario: precio,
+        costo: precio * (+i.qty || 0) };
+    });
+    const subtotal = its.reduce((s, i) => s + i.costo, 0);
+    const perdida = subtotal * ((+f.perdida_pct || 0) / 100);
+    const total = subtotal + perdida;
+    const cant = +f.cantidad_producida > 0 ? +f.cantidad_producida : 1;
+    const costoUnidad = total / cant;
+    const meta = (+f.meta_cmv_pct || 0) / 100;
+    const precio = +f.precio_menu || 0;
+    const cmv = precio > 0 ? costoUnidad / precio : 0;
+    for (const i of its) i.cmv = precio > 0 ? (i.costo / cant) / precio : 0;
+    const utilidad = precio - costoUnidad;
+    const margen = precio > 0 ? utilidad / precio : 0;
+    calc[f.id] = { ...f, items: its, subtotal, perdida_monto: perdida,
+      total, costo_unidad: costoUnidad,
+      precio_sugerido: meta > 0 ? costoUnidad / meta : 0,
+      cmv_actual: cmv, utilidad_bruta: utilidad, margen_contribucion: margen,
+      semaforo: !precio ? '' : cmv <= 0.35 ? 'verde'
+        : cmv < 0.40 ? 'amarillo' : 'rojo',
+      gastos_operativos_pct: opex.pct_total,
+      ganancia_neta_pct: margen - opex.pct_total };
+  }
+  const preelaborados = fichas.filter(f => f.kind === 'preelaborado')
+    .map(f => calc[f.id]);
+  const finales = fichas.filter(f => f.kind === 'final').map(f => calc[f.id]);
+  const conPrecio = finales.filter(f => f.precio_menu > 0);
+  const avg = a => a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0;
+  return { mapa, mapa_categorias: MAPA_CATEGORIAS, preelaborados, finales,
+    indice: { productos: finales, preelaborados,
+      mc_promedio: avg(conPrecio.map(f => f.margen_contribucion)),
+      overall_cmv: avg(conPrecio.map(f => f.cmv_actual)) },
+    opex };
+}
+async function opexData(bakeryId) {
+  let rows = await db.run('SELECT * FROM opex WHERE bakery_id=? ORDER BY id',
+    [bakeryId]);
+  if (!rows.length) {
+    for (const [grupo, conceptos] of OPEX_GRUPOS)
+      for (const concepto of conceptos)
+        await db.run('INSERT INTO opex (bakery_id,grupo,concepto,monto) VALUES (?,?,?,0)',
+          [bakeryId, grupo, concepto]);
+    rows = await db.run('SELECT * FROM opex WHERE bakery_id=? ORDER BY id',
+      [bakeryId]);
+  }
+  const bk = (await db.run('SELECT opex_venta_neta FROM bakeries WHERE id=?',
+    [bakeryId]))[0] || {};
+  const ventaNeta = +bk.opex_venta_neta > 0 ? +bk.opex_venta_neta : 1000;
+  const grupos = OPEX_GRUPOS.map(([grupo]) => {
+    const items = rows.filter(r => r.grupo === grupo)
+      .map(r => ({ ...r, pct: ventaNeta > 0 ? (+r.monto || 0) / ventaNeta : 0 }));
+    const total = items.reduce((s, i) => s + (+i.monto || 0), 0);
+    return { grupo, items, total, pct: ventaNeta > 0 ? total / ventaNeta : 0 };
+  });
+  const total = grupos.reduce((s, g) => s + g.total, 0);
+  return { grupos, total, venta_neta: ventaNeta,
+    pct_total: ventaNeta > 0 ? total / ventaNeta : 0 };
+}
+app.get('/api/ficha', auth, wrap(async (req, res) => {
+  res.json(await fichaData(req.bakeryId));
+}));
+async function saveFicha(req, res, id) {
+  const b = req.body || {};
+  const kind = b.kind === 'preelaborado' ? 'preelaborado' : 'final';
+  const name = String(b.name || '').trim();
+  if (!name) return res.status(400).json({ error: 'Falta el nombre' });
+  const fields = [kind, name, String(b.category || '').trim(),
+    String(b.description || ''),
+    b.perdida_pct === undefined ? (kind === 'preelaborado' ? 3 : 5)
+      : Math.max(0, +b.perdida_pct || 0),
+    Math.max(0, +b.cantidad_producida || 0),
+    String(b.unidad_producida || 'unidad').trim() || 'unidad',
+    Math.max(0, +b.meta_cmv_pct || 0), Math.max(0, +b.precio_menu || 0)];
+  let fichaId = id;
+  if (id) {
+    const owned = await db.run('SELECT id FROM fichas WHERE id=? AND bakery_id=?',
+      [id, req.bakeryId]);
+    if (!owned.length) return res.status(404).json({ error: 'No encontrada' });
+    await db.run(`UPDATE fichas SET kind=?,name=?,category=?,description=?,
+      perdida_pct=?,cantidad_producida=?,unidad_producida=?,meta_cmv_pct=?,
+      precio_menu=? WHERE id=? AND bakery_id=?`,
+      [...fields, id, req.bakeryId]);
+    await db.run('DELETE FROM ficha_items WHERE ficha_id=?', [id]);
+  } else {
+    const rows = await db.run(`INSERT INTO fichas (bakery_id,kind,name,category,
+      description,perdida_pct,cantidad_producida,unidad_producida,meta_cmv_pct,
+      precio_menu,created) VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+      [req.bakeryId, ...fields, now()]);
+    fichaId = rows[0].id;
+  }
+  for (const i of (Array.isArray(b.items) ? b.items : [])) {
+    if (!(+i.qty > 0) || !Number(i.source_id)) continue;
+    // La materia prima tiene que ser de este negocio.
+    if (i.source_type === 'preelaborado') {
+      const ok = await db.run(
+        "SELECT id FROM fichas WHERE id=? AND bakery_id=? AND kind='preelaborado'",
+        [Number(i.source_id), req.bakeryId]);
+      if (!ok.length) continue;
+    } else {
+      const ok = await db.run(
+        "SELECT id FROM products WHERE id=? AND bakery_id=? AND kind IN ('ingrediente','preelaborado')",
+        [Number(i.source_id), req.bakeryId]);
+      if (!ok.length) continue;
+    }
+    await db.run(`INSERT INTO ficha_items (ficha_id,source_type,source_id,qty,unit)
+      VALUES (?,?,?,?,?)`, [fichaId,
+      i.source_type === 'preelaborado' ? 'preelaborado' : 'mapa',
+      Number(i.source_id), +i.qty, String(i.unit || '')]);
+  }
+  const data = await fichaData(req.bakeryId);
+  const ficha = [...data.preelaborados, ...data.finales]
+    .find(f => f.id === fichaId);
+  res.json({ id: fichaId, ficha });
+}
+app.post('/api/ficha', auth, wrap((req, res) => saveFicha(req, res, null)));
+app.put('/api/ficha/:id', auth, wrap((req, res) =>
+  saveFicha(req, res, Number(req.params.id))));
+app.delete('/api/ficha/:id', auth, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const owned = await db.run('SELECT id FROM fichas WHERE id=? AND bakery_id=?',
+    [id, req.bakeryId]);
+  if (!owned.length) return res.status(404).json({ error: 'No encontrada' });
+  await db.run('DELETE FROM ficha_items WHERE ficha_id=?', [id]);
+  await db.run('DELETE FROM fichas WHERE id=? AND bakery_id=?', [id, req.bakeryId]);
+  res.json({ ok: true });
+}));
+app.put('/api/opex', auth, wrap(async (req, res) => {
+  const b = req.body || {};
+  await opexData(req.bakeryId); // crea las filas si faltan
+  for (const i of (Array.isArray(b.items) ? b.items : []))
+    await db.run('UPDATE opex SET monto=? WHERE id=? AND bakery_id=?',
+      [Math.max(0, +i.monto || 0), Number(i.id), req.bakeryId]);
+  if (b.venta_neta !== undefined)
+    await db.run('UPDATE bakeries SET opex_venta_neta=? WHERE id=?',
+      [Math.max(0, +b.venta_neta || 0), req.bakeryId]);
+  res.json({ opex: await opexData(req.bakeryId) });
+}));
+
 // ---------- Pedidos ----------
 async function ordersWithItems(bakeryId) {
   const orders = await db.run(
@@ -637,10 +890,23 @@ app.get('/api/orders', auth, wrap(async (req, res) => {
   res.json({ orders: await ordersWithItems(req.bakeryId) });
 }));
 
+const TURNOS = ['mañana', 'tarde', 'noche'];
+function orderError(o) {
+  if (!TURNOS.includes(String(o.date || o.turno || '').toLowerCase()))
+    return 'Elige mañana, tarde o noche';
+  if (o.fulfillment === 'delivery' && !String(o.address || '').trim())
+    return 'Falta la dirección de entrega';
+  if (o.fulfillment === 'delivery' && !String(o.phone || '').trim())
+    return 'Falta el número celular';
+  return null;
+}
 app.post('/api/orders', auth, wrap(async (req, res) => {
   const o = req.body || {};
   if (!o.customer_name || !Array.isArray(o.items) || !o.items.length)
     return res.status(400).json({ error: 'Falta cliente o productos' });
+  const err = orderError(o);
+  if (err) return res.status(400).json({ error: err });
+  o.date = String(o.date || o.turno).toLowerCase();
   const total = o.items.reduce((s, i) => s + i.qty * i.price, 0);
   const rows = await db.run(
     `INSERT INTO orders (bakery_id,customer_name,phone,fulfillment,address,date,time,notes,total,source,created)
@@ -833,7 +1099,7 @@ app.get('/api/summary', auth, wrap(async (req, res) => {
   const products = await db.run('SELECT * FROM products WHERE bakery_id=?', [req.bakeryId]);
   const weekAgo = Date.now() - 7 * 864e5;
   res.json({
-    today_orders: orders.filter(o => o.date === today && o.status !== 'entregado'),
+    today_orders: orders.filter(o => String(o.created).slice(0, 10) === today && o.status !== 'entregado'),
     upcoming: orders.filter(o => o.status !== 'entregado').slice(0, 5),
     production: orders.filter(o => ['pendiente', 'horneando'].includes(o.status))
       .flatMap(o => o.items)
@@ -859,7 +1125,8 @@ app.get('/api/public/:slug', wrap(async (req, res) => {
   const all = await enrichedProducts(rows[0].id);
   const products = all
     .filter(p => (p.kind === 'producto' || p.kind === 'vivere') && p.price > 0)
-    .map(p => ({ id: p.id, name: p.name, price: p.price, unit: p.unit,
+    .map(p => ({ id: p.id, name: p.name, presentation: p.presentation,
+                 price: p.price, unit: p.unit,
                  kind: p.kind, category: p.category,
                  menu_category: p.menu_category,
                  price_bs: p.price * rates.tasa_bcv }));
@@ -878,6 +1145,9 @@ app.post('/api/public/:slug/order', wrap(async (req, res) => {
   const o = req.body || {};
   if (!o.customer_name || !Array.isArray(o.items) || !o.items.length)
     return res.status(400).json({ error: 'Falta cliente o productos' });
+  const err = orderError(o);
+  if (err) return res.status(400).json({ error: err });
+  o.date = String(o.date || o.turno).toLowerCase();
   // Precios siempre desde la base de datos, nunca desde el cliente
   const catalog = await enrichedProducts(bakeryId);
   const items = [];
@@ -885,7 +1155,7 @@ app.post('/api/public/:slug/order', wrap(async (req, res) => {
     const p = catalog.find(x => x.id === Number(i.product_id) &&
       (x.kind === 'producto' || x.kind === 'vivere') && x.price > 0);
     if (!p) return res.status(400).json({ error: 'Producto no válido' });
-    items.push({ name: p.name, qty: Math.max(1, +i.qty || 1), price: p.price });
+    items.push({ name: p.presentation ? p.name + ' (' + p.presentation + ')' : p.name, qty: Math.max(1, +i.qty || 1), price: p.price });
   }
   const total = items.reduce((s, i) => s + i.qty * i.price, 0);
   const token = crypto.randomBytes(18).toString('hex');
@@ -945,8 +1215,8 @@ app.get('/p/:slug/manifest.webmanifest', wrap(async (req, res) => {
     start_url: '/p/' + req.params.slug,
     scope: '/p/' + req.params.slug,
     display: 'standalone',
-    background_color: '#faf7f2',
-    theme_color: '#292524',
+    background_color: '#1c1917',
+    theme_color: '#1c1917',
     related_applications: [{ platform: 'webapp',
       url: '/p/' + req.params.slug + '/manifest.webmanifest' }],
     icons: [
@@ -974,7 +1244,7 @@ app.get('/*splat', (req, res) => {
 initDb().then(async () => {
   await loadSavedRate();
   fetchRate();
-  setInterval(fetchRate, 6 * 3600e3); // tasa BCV diaria, revisa cada 6 h
+  setInterval(fetchRate, 3600e3); // tasa BCV del día, revisa cada hora
   app.listen(PORT, () =>
     console.log('Panadería app escuchando en puerto ' + PORT));
 });

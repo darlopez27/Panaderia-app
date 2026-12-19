@@ -14,14 +14,20 @@ panaderías: cada una crea su cuenta y sus datos quedan separados.
   editar y eliminar.
 - **Chat:** conversaciones con los clientes; responde como la panadería.
 - **Productos:** lo vendible por categoría — Panadería, Pastelería,
-  Charcutería, Bebidas y Víveres — con precio en $ y Bs (tasa BCV
-  oficial automática) y stock.
-- **Inventario de Insumos:** materia prima y empaques (harina, levadura,
-  azúcar, bolsas…), que no se venden. Tres sub-opciones:
-  *Insumos / Materia prima* (catálogo), *Existencias / Stock* (cuánto
-  queda, con stock mínimo y aviso «por agotarse») y
-  *Compras / Reabastecimiento* (lo que falta y el registro de entradas;
-  cada entrada suma al stock).
+  Charcutería, Bebidas y Víveres — con presentación libre escrita por
+  el dueño (Combo 6 panes, 1 litro, 5 galletas…), precio en $ y Bs
+  (tasa BCV oficial automática, con la fecha de hoy) y stock.
+- **Inventario de Insumos:** la ficha técnica de costeo completa, en
+  orden: *Mapa de compra* (proveedor, cantidad, precio de compra,
+  precio unitario, pérdida, precio final y factor de rendimiento),
+  *Preelaborado* (sub-recetas), *Producto final* (costo, meta CMV,
+  precio sugerido, utilidad, margen y semáforo), *Índice de
+  productos* y *Gastos operativos*. Los insumos no se venden ni salen
+  en el menú del cliente.
+
+Los pedidos se piden para **mañana, tarde o noche** con su hora; el
+delivery pide dirección y número celular. El fondo es oscuro estilo
+pizarra con iconos de panadería y tarjetas claras que resaltan.
 
 El engranaje de arriba abre los ajustes: nombre, WhatsApp, tasa BCV
 manual (0 = automática), enlace de clientes y cerrar sesión. En la

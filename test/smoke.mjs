@@ -48,7 +48,7 @@ try {
   const cookieA = regA.cookie;
   const prod = await req('/api/products', { method: 'POST', cookie: cookieA,
     body: { name: 'Pan francés', kind: 'producto', category: 'Panadería',
-      price: 0.5, stock: 100, unit: 'unidad' } });
+      presentation: 'Combo 6 panes', price: 1, stock: 100, unit: 'combo' } });
   check('crear producto simple', prod.status === 200 && prod.data.id > 0);
   const bebida = await req('/api/products', { method: 'POST', cookie: cookieA,
     body: { name: 'Refresco 1 litro', kind: 'vivere', category: 'Bebidas',
@@ -103,16 +103,35 @@ try {
   check('menú del cliente sin insumos',
     pub.status === 200 && pub.data.products.length === 2 &&
     !pub.data.products.some(p => /harina|levadura/i.test(p.name)));
+  check('presentación libre en el menú (Combo 6 panes)',
+    pub.data.products.find(p => p.name === 'Pan francés')
+      .presentation === 'Combo 6 panes');
+  const hoyCaracas = new Intl.DateTimeFormat('en-CA',
+    { timeZone: 'America/Caracas' }).format(new Date());
+  check('tasa BCV con fecha de hoy (Caracas), no pegada en ayer',
+    pub.data.rates.hoy === hoyCaracas);
   check('API pública no expone WhatsApp', !('whatsapp' in pub.data.bakery));
   const order = await req('/api/public/panaderia-la-espiga/order',
     { method: 'POST', body: {
       customer_name: 'María Pérez', phone: '04141234567',
-      fulfillment: 'retiro', date: '2026-12-20', time: '10:00',
-      items: [{ product_id: prod.data.id, qty: 10 }],
+      fulfillment: 'retiro', date: 'mañana', time: '10:00',
+      items: [{ product_id: prod.data.id, qty: 5 }],
       messages: [{ sender: 'cliente', text: '10 panes franceses' }],
     } });
   check('pedido del cliente guardado (10 × $0.50 = $5)',
     order.status === 200 && order.data.total === 5);
+  const deliverySinDatos = await req('/api/public/panaderia-la-espiga/order',
+    { method: 'POST', body: { customer_name: 'Ana', fulfillment: 'delivery',
+      date: 'tarde', time: '16:00',
+      items: [{ product_id: prod.data.id, qty: 1 }], messages: [] } });
+  check('delivery sin dirección ni celular se rechaza',
+    deliverySinDatos.status === 400);
+  const fechaVieja = await req('/api/public/panaderia-la-espiga/order',
+    { method: 'POST', body: { customer_name: 'Ana', fulfillment: 'retiro',
+      date: '2026-12-20', time: '16:00',
+      items: [{ product_id: prod.data.id, qty: 1 }], messages: [] } });
+  check('fecha día-mes-año ya no se acepta: mañana/tarde/noche',
+    fechaVieja.status === 400);
   const badOrder = await req('/api/public/panaderia-la-espiga/order',
     { method: 'POST', body: { customer_name: 'X',
       items: [{ product_id: harina.data.id, qty: 1 }], messages: [] } });
@@ -136,8 +155,8 @@ try {
   check('cliente no recibe mensajes de estado',
     status.status === 200 && status.data.messages.length === 0);
   const productsAfter = await req('/api/products', { cookie: cookieA });
-  check('al entregar se descuenta el stock del producto (100 − 10 = 90)',
-    productsAfter.data.products.find(p => p.id === prod.data.id).stock === 90);
+  check('al entregar se descuenta el stock del producto (100 − 5 = 95)',
+    productsAfter.data.products.find(p => p.id === prod.data.id).stock === 95);
   // Respuesta manual sí llega
   await req('/api/conversations/' + convs.data.conversations[0].id + '/reply',
     { method: 'POST', cookie: cookieA, body: { text: 'Ya puedes pasar.' } });
@@ -152,7 +171,73 @@ try {
     summary.data.today_orders_count === 1 && summary.data.today_sales === 5 &&
     summary.data.low_stock_count === 1);
 
-  // Interfaz: pestañas exactas y sin pantallas de cálculo
+  // Ficha técnica de costeo dentro de Inventario de Insumos
+  // Mapa: mantequilla 10 kg por $25, uso 1, pérdida 0.2
+  // precio unitario 2.50, % pérdida 20%, precio final 3.00, factor 80%
+  const mantequilla = await req('/api/products', { method: 'POST', cookie: cookieA,
+    body: { name: 'Mantequilla', kind: 'ingrediente', unit: 'kg',
+      category: 'LÁCTEOS Y HUEVOS', supplier: 'Proveedor X',
+      pack_qty: 10, pack_unit: 'kg', pack_price: 25,
+      uso_qty: 1, perdida_qty: 0.2, stock: 10 } });
+  await req('/api/products/' + harina.data.id, { method: 'PUT', cookie: cookieA,
+    body: { name: 'Harina de trigo panadera', kind: 'ingrediente', unit: 'kg',
+      pack_qty: 25, pack_unit: 'kg', pack_price: 25, uso_qty: 1,
+      perdida_qty: 0, stock: 25, min_stock: 5 } });
+  let ficha = await req('/api/ficha', { cookie: cookieA });
+  const mant = ficha.data.mapa.find(m => m.name === 'Mantequilla');
+  check('mapa de compra: precio unitario/final y factor (Excel)',
+    Math.abs(mant.precio_unitario - 2.5) < 1e-9 &&
+    Math.abs(mant.pct_perdida - 0.2) < 1e-9 &&
+    Math.abs(mant.precio_final - 3) < 1e-9 &&
+    Math.abs(mant.factor - 0.8) < 1e-9 && Math.abs(mant.limpio - 0.8) < 1e-9);
+  // Preelaborado: 2 kg harina ($1) + 0.5 kg mantequilla ($3) = 3.50
+  // pérdida 3% = 3.605, salen 5 kg -> costo/unidad 0.721
+  const pre = await req('/api/ficha', { method: 'POST', cookie: cookieA,
+    body: { kind: 'preelaborado', name: 'Masa de cachito',
+      cantidad_producida: 5, unidad_producida: 'kg',
+      items: [{ source_type: 'mapa', source_id: harina.data.id, qty: 2, unit: 'kg' },
+              { source_type: 'mapa', source_id: mantequilla.data.id, qty: 0.5, unit: 'kg' }] } });
+  check('preelaborado: subtotal, pérdida 3% y costo por unidad',
+    pre.status === 200 && Math.abs(pre.data.ficha.subtotal - 3.5) < 1e-9 &&
+    Math.abs(pre.data.ficha.total - 3.605) < 1e-9 &&
+    Math.abs(pre.data.ficha.costo_unidad - 0.721) < 1e-9);
+  // Gastos operativos: salarios 100 + gas 50, venta neta 1000 -> 15%
+  ficha = await req('/api/ficha', { cookie: cookieA });
+  const opexItems = ficha.data.opex.grupos.flatMap(g => g.items);
+  const salarios = opexItems.find(i => i.concepto === 'Colaboradores');
+  const gas = opexItems.find(i => i.concepto === 'Gas');
+  await req('/api/opex', { method: 'PUT', cookie: cookieA,
+    body: { venta_neta: 1000, items: [{ id: salarios.id, monto: 100 },
+      { id: gas.id, monto: 50 }] } });
+  // Producto final: 5 kg masa (0.721) = 3.605, margen error 5% = 3.78525
+  // salen 10 -> costo/unidad 0.378525, meta 35% -> sugerido 1.0815
+  // precio 1.20 -> CMV 31.5% verde, utilidad 0.821475, margen 68.5%
+  const fin = await req('/api/ficha', { method: 'POST', cookie: cookieA,
+    body: { kind: 'final', name: 'Cachito', category: 'Panadería',
+      cantidad_producida: 10, unidad_producida: 'unidad',
+      meta_cmv_pct: 35, precio_menu: 1.2,
+      description: 'Hornear 20 minutos.',
+      items: [{ source_type: 'preelaborado', source_id: pre.data.id, qty: 5, unit: 'kg' }] } });
+  const ff = fin.data.ficha;
+  check('producto final: costo, precio sugerido, CMV y semáforo',
+    fin.status === 200 && Math.abs(ff.costo_unidad - 0.378525) < 1e-6 &&
+    Math.abs(ff.precio_sugerido - 0.378525 / 0.35) < 1e-6 &&
+    ff.semaforo === 'verde' &&
+    Math.abs(ff.utilidad_bruta - (1.2 - 0.378525)) < 1e-6);
+  check('gastos operativos asignados (15% de la venta neta)',
+    Math.abs(ff.gastos_operativos_pct - 0.15) < 1e-9 &&
+    Math.abs(ff.ganancia_neta_pct -
+      (ff.margen_contribucion - 0.15)) < 1e-9);
+  ficha = await req('/api/ficha', { cookie: cookieA });
+  check('índice de productos con promedios',
+    ficha.data.indice.productos.length === 1 &&
+    ficha.data.indice.preelaborados.length === 1 &&
+    Math.abs(ficha.data.indice.overall_cmv - ff.cmv_actual) < 1e-9);
+  check('insumos de la ficha no salen en el menú del cliente',
+    !(await req('/api/public/panaderia-la-espiga')).data.products
+      .some(p => /mantequilla|masa/i.test(p.name)));
+
+  // Interfaz: pestañas exactas
   const appJs = await (await fetch(base + '/app.js')).text();
   const tabsBlock = appJs.slice(appJs.indexOf('const TABS'),
     appJs.indexOf('const STATUS_LABEL'));
@@ -160,14 +245,20 @@ try {
     ['Hoy', 'Pedidos', 'Chat', 'Productos', 'Inventario de']
       .every(t => tabsBlock.includes(t)) &&
     !/Clientes|Costos|Fichas|Ingredientes|Ajustes/.test(tabsBlock));
-  check('sin textos de cálculo de elaboración en la interfaz',
-    !/ficha|receta|cmv|costos fijos|semáforo|pre-elaborado/i.test(appJs));
-  check('sub-opciones de insumos en la interfaz',
-    appJs.includes('Insumos /') && appJs.includes('Existencias /') &&
-    appJs.includes('Compras /') && appJs.includes('por agotarse'));
-  check('título centrado y formato elegante',
-    appJs.includes('headerHtml') &&
-    (await (await fetch(base + '/styles.css')).text()).includes('#faf7f2'));
+  check('sub-pestañas de la ficha técnica en Inventario de Insumos',
+    ['Mapa de', 'Preelaborado', 'Producto', 'Índice de',
+     'Gastos'].every(t => appJs.includes(t)) &&
+    !appJs.includes('Existencias /') && !appJs.includes('Reabastecimiento'));
+  check('presentación libre y turno mañana/tarde/noche en la interfaz',
+    appJs.includes('Presentación / cómo se vende') &&
+    appJs.includes('Combo 6 panes') &&
+    appJs.includes("['Mañana', 'Tarde', 'Noche']") &&
+    !appJs.includes('type="date" value="${esc(o ? o.date'));
+  const cssText = await (await fetch(base + '/styles.css')).text();
+  check('fondo oscuro pizarra y título centrado',
+    appJs.includes('headerHtml') && cssText.includes('#1c1917') &&
+    cssText.includes('data:image/svg+xml') &&
+    cssText.includes('text-align:center;color:#fff7ed'));
   const customerCode = appJs.slice(appJs.indexOf('CLIENTE:'),
     appJs.indexOf('ADMINISTRADOR'));
   check('cliente sin WhatsApp ni estados en su código',
@@ -235,6 +326,14 @@ try {
   const editB = await req('/api/products/' + prod.data.id,
     { method: 'PUT', cookie: cookieB, body: { name: 'Robado', price: 1 } });
   check('aislamiento: B no puede editar producto de A', editB.status === 404);
+  const fichaB = await req('/api/ficha', { cookie: cookieB });
+  check('aislamiento: B no ve la ficha técnica de A',
+    fichaB.data.mapa.length === 0 && fichaB.data.finales.length === 0 &&
+    fichaB.data.preelaborados.length === 0);
+  const editFichaB = await req('/api/ficha/' + fin.data.id,
+    { method: 'PUT', cookie: cookieB,
+      body: { kind: 'final', name: 'Robado', items: [] } });
+  check('aislamiento: B no puede editar ficha de A', editFichaB.status === 404);
   const noAuth = await req('/api/orders');
   check('sin sesión no se puede entrar', noAuth.status === 401);
 
