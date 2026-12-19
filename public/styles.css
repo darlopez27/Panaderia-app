@@ -44,3 +44,14 @@ nav.tabs button.on{color:var(--brand);font-weight:700}
 .err{color:var(--bad);font-size:14px;margin:8px 0}
 .ok{color:var(--ok);font-size:14px;margin:8px 0}
 a{color:var(--brand)}
+.btn.danger{color:var(--bad);border-color:var(--bad)}
+.loss-card{border:2px solid var(--bad);background:#fef2f2}
+#alert-banner{position:fixed;top:12px;left:12px;right:12px;max-width:536px;margin:0 auto;background:#2b1a10;color:#fff;padding:14px 16px;border-radius:12px;font-size:15px;font-weight:600;box-shadow:0 6px 20px rgba(0,0,0,.3);z-index:50;opacity:0;pointer-events:none;transition:opacity .25s}
+#alert-banner.show{opacity:1;pointer-events:auto}
+nav.tabs button{position:relative}
+.tab-badge{position:absolute;top:4px;right:calc(50% - 24px);background:var(--bad);color:#fff;border-radius:99px;font-size:10px;font-weight:800;padding:1px 6px}
+
+.rate-bar{position:sticky;top:0;z-index:9;background:#2b1a10;color:#ffe9d2;text-align:center;padding:8px 12px;font-size:14px;box-shadow:0 2px 6px rgba(0,0,0,.18)}
+.sem-verde{background:#d1fae5;color:#065f46}
+.sem-amarillo{background:#fef3c7;color:#92400e}
+.sem-rojo{background:#fee2e2;color:#991b1b}

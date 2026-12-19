@@ -2,7 +2,28 @@ const $ = (s, el = document) => el.querySelector(s);
 const app = $('#app');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const money = n => '$' + Number(n || 0).toFixed(2);
+let RATE_BCV = 0; // tasa efectiva (BCV oficial automática o manual)
+const bsFmt = n => 'Bs ' + Number(n || 0).toLocaleString('es-VE',
+  { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const money = n => '$' + Number(n || 0).toFixed(2) +
+  (RATE_BCV > 0 ? ' · ' + bsFmt(Number(n || 0) * RATE_BCV) : '');
+const moneyUsd = n => '$' + Number(n || 0).toFixed(2);
+function rateBar(rates) {
+  if (!rates || !(rates.tasa_bcv > 0))
+    return '<div class="rate-bar">💵 Tasa BCV: actualizando…</div>';
+  const fecha = rates.fecha ? new Date(rates.fecha).toLocaleDateString('es-VE') : '';
+  return `<div class="rate-bar">💵 <b>$1 = ${bsFmt(rates.tasa_bcv)}</b> BCV oficial${fecha ? ' · ' + fecha : ''}` +
+    (rates.tasa_variante > 0 ? ` &nbsp;|&nbsp; Variante: ${bsFmt(rates.tasa_variante)}` : '') +
+    '</div>';
+}
+const semaforoBadge = p => !p.semaforo ? '' :
+  `<span class="badge sem-${p.semaforo}">${p.semaforo === 'verde' ? '🟢' :
+    p.semaforo === 'amarillo' ? '🟡' : '🔴'} Margen ${Math.round(p.margin_pct)}%</span>`;
+const CATEGORY_SUGGESTIONS = ['Lácteos y huevos','Carnes rojas y blancas','Pescados y mariscos',
+  'Frutas y vegetales','Granos y cereales','Aceites, grasas y vinagres','Especias y condimentos',
+  'Salsas y aderezos envasados','Azúcares y edulcorantes','Procesados','Pre-elaborado',
+  'Bebidas (no alcohólicas)','Bebidas alcohólicas','Envases y desechables',
+  'Limpieza y sanitización','Panadería','Dulces y galletas','Víveres','Otros'];
 async function api(path, opts = {}) {
   const r = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
@@ -14,6 +35,52 @@ async function api(path, opts = {}) {
   return data;
 }
 const waIcon = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" style="vertical-align:-3px"><path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5.1-1.3A10 10 0 1 0 12 2zm5.2 14.2c-.2.6-1.3 1.2-1.8 1.2-.5.1-1 .2-3.4-.7-2.9-1.2-4.7-4.1-4.9-4.3-.1-.2-1.1-1.5-1.1-2.9s.7-2 1-2.3c.2-.3.5-.3.7-.3h.5c.2 0 .4 0 .6.5l.9 2.1c.1.2.1.4 0 .6l-.4.6-.4.5c-.1.1-.3.3-.1.6.2.3.8 1.3 1.7 2.1 1.2 1.1 2.2 1.4 2.5 1.6.3.1.5.1.7-.1l1-1.2c.2-.3.4-.2.7-.1l2.1 1c.3.2.5.3.6.4 0 .1 0 .7-.2 1.1z"/></svg>';
+
+// ============ Alertas: sonido + aviso visual ============
+// Sonido generado en el navegador (sin archivos). El navegador solo
+// deja sonar después de que la persona tocó algo en la página.
+let audioCtx = null;
+function beep(times = 2) {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    for (let i = 0; i < times; i++) {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = 'sine'; o.frequency.value = 880;
+      g.gain.setValueAtTime(0.25, audioCtx.currentTime + i * 0.35);
+      g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + i * 0.35 + 0.3);
+      o.connect(g).connect(audioCtx.destination);
+      o.start(audioCtx.currentTime + i * 0.35);
+      o.stop(audioCtx.currentTime + i * 0.35 + 0.32);
+    }
+  } catch {}
+}
+document.addEventListener('pointerdown', () => {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch {}
+}, { once: true });
+function banner(text) {
+  let b = $('#alert-banner');
+  if (!b) {
+    b = document.createElement('div');
+    b.id = 'alert-banner';
+    document.body.appendChild(b);
+  }
+  b.textContent = text;
+  b.className = 'show';
+  clearTimeout(b._t);
+  b._t = setTimeout(() => { b.className = ''; }, 8000);
+  b.onclick = () => { b.className = ''; };
+}
+function notify(title, body) {
+  banner(title + (body ? ' — ' + body : ''));
+  try {
+    if ('Notification' in window && Notification.permission === 'granted')
+      new Notification(title, { body, icon: '/icon-192.png' });
+  } catch {}
+}
 
 // ============ CLIENTE: chat Tu agente personal ============
 // Instalación como icono: el navegador no permite instalar en silencio;
@@ -39,9 +106,10 @@ const slugMatch = location.pathname.match(/^\/p\/([a-z0-9-]+)/);
 if (slugMatch) customerChat(slugMatch[1]); else adminApp();
 
 async function customerChat(slug) {
-  let bakery, products;
+  let bakery, products, rates;
   try {
-    ({ bakery, products } = await api('/api/public/' + slug));
+    ({ bakery, products, rates } = await api('/api/public/' + slug));
+    RATE_BCV = rates ? rates.tasa_bcv : 0;
   } catch {
     app.innerHTML = '<div class="wrap"><div class="card">Panadería no encontrada. Revisa el enlace.</div></div>';
     return;
@@ -54,7 +122,7 @@ async function customerChat(slug) {
     <header class="top"><div class="in"><div><h1>🍞 ${esc(bakery.name)}</h1>
     <small>Tu agente personal</small></div>
     <button class="btn install small" id="install-btn" hidden>📲 Instalar</button>
-    </div></header>
+    </div></header>${rateBar(rates)}
     <div class="wrap">
       <div class="chat" id="chat"></div>
       <div id="controls"></div>
@@ -102,14 +170,27 @@ async function customerChat(slug) {
     scroll();
   }
 
+  let cat = null; // 'producto' = elaborados, 'vivere' = víveres
+  const catLabel = k => k === 'vivere' ? '🛒 Víveres' : '🥐 Elaborados de la panadería';
   function askProduct() {
     if (!products.length) {
       say('Todavía no hay productos cargados.');
       return;
     }
+    const kinds = [...new Set(products.map(p => p.kind || 'producto'))];
+    if (!cat && kinds.length > 1) {
+      say(order.items.length ? '¿Quieres agregar algo más? Elige:' :
+        `¡Hola! Soy Tu agente personal de ${bakery.name}. ¿Qué quieres pedir?`);
+      chips(kinds.map(k => [catLabel(k), () => { cat = k; askProduct(); }])
+        .concat(order.items.length ? [['✅ Eso es todo', askName]] : []));
+      return;
+    }
+    const list = products.filter(p => (p.kind || 'producto') === (cat || kinds[0]));
     say(order.items.length ? '¿Quieres agregar algo más?' :
       `¡Hola! Soy Tu agente personal de ${bakery.name}. ¿Qué quieres pedir?`);
-    chips(products.map(p => [`${p.name} — ${money(p.price)}`, () => askQty(p)])
+    chips(list.map(p => [`${p.kind === 'vivere' ? '🛒' : '🥐'} ${p.name} — ${money(p.price)}`,
+        () => askQty(p)])
+      .concat(kinds.length > 1 ? [['↩️ Ver la otra categoría', () => { cat = null; askProduct(); }]] : [])
       .concat(order.items.length ? [['✅ Eso es todo', askName]] : []));
   }
   function askQty(p) {
@@ -171,11 +252,33 @@ async function customerChat(slug) {
       });
       say(`🎉 ¡Pedido guardado! Número #${r.order_id}, total ${money(r.total)}. ` +
           `La panadería ya lo tiene en su aplicación. ¡Gracias!`);
+      say('Déjame este chat abierto y te aviso aquí cuando tu pedido avance: horneando, listo y entregado. 🔔');
       controls.innerHTML = '<button class="btn block" onclick="location.reload()">Hacer otro pedido</button>';
+      watchOrder(r.token);
     } catch (e) {
       say('Hubo un error guardando el pedido: ' + e.message + '. Inténtalo otra vez.');
       chips([['Reintentar', confirm]]);
     }
+  }
+  // Avisos al cliente mientras tenga el chat abierto: cambio de estado
+  // o respuesta de la panadería => mensaje + sonido + aviso visual.
+  function watchOrder(token) {
+    if (!token) return;
+    let lastStatus = 'pendiente', lastMsgId = 0;
+    setInterval(async () => {
+      try {
+        const d = await api('/api/order-status?token=' + encodeURIComponent(token));
+        for (const m of d.messages) {
+          if (m.id > lastMsgId) {
+            lastMsgId = m.id;
+            say(m.text);
+            beep(2);
+            notify('🔔 ' + bakery.name, m.text);
+          }
+        }
+        if (d.order.status !== lastStatus) lastStatus = d.order.status;
+      } catch {}
+    }, 12000);
   }
   askProduct();
 }
@@ -186,18 +289,44 @@ async function adminApp() {
   try { bakery = (await api('/api/me')).bakery; } catch {}
   if (!bakery) return authScreen();
   let tab = 'hoy';
+  let invCat = '', costosCat = '';
+  let pendingBadge = 0;
+  // Alertas del administrador: pregunta cada 12 s si entró un pedido
+  // nuevo; si sí, suena, sale el aviso y se marca la pestaña Pedidos.
+  let alertBaseline = null;
+  async function pollAlerts() {
+    try {
+      const a = await api('/api/alerts');
+      pendingBadge = a.pending_count;
+      if (alertBaseline === null) {
+        alertBaseline = a.latest_order_id;
+      } else if (a.latest_order_id > alertBaseline) {
+        alertBaseline = a.latest_order_id;
+        beep(3);
+        notify('🧾 ¡Pedido nuevo!',
+          a.latest_order ? `${a.latest_order.customer_name} — ${money(a.latest_order.total)}` : '');
+        if (tab === 'pedidos' || tab === 'hoy' || tab === 'chat') render();
+      }
+      const badge = $('.tab-badge');
+      if (badge) badge.textContent = pendingBadge || '';
+    } catch {}
+  }
+  pollAlerts();
+  setInterval(pollAlerts, 12000);
   const tabs = [['hoy', '🏠', 'Hoy'], ['pedidos', '🧾', 'Pedidos'],
     ['chat', '💬', 'Chat'], ['inventario', '📦', 'Inventario'],
     ['costos', '💰', 'Costos'], ['clientes', '👥', 'Clientes'],
     ['ajustes', '⚙️', 'Ajustes']];
   function shell(content) {
+    RATE_BCV = bakery.rate ? bakery.rate.tasa_bcv : (bakery.tasa_bcv_efectiva || 0);
     app.innerHTML = `
       <header class="top"><div class="in"><div><h1>🍞 ${esc(bakery.name)}</h1>
-      <small>Panel del administrador</small></div></div></header>
+      <small>Panel del administrador</small></div></div></header>${rateBar(bakery.rate)}
       <div class="wrap">${content}</div>
       <nav class="tabs">${tabs.map(([id, ic, label]) =>
         `<button data-tab="${id}" class="${tab === id ? 'on' : ''}">
-         <span class="ic">${ic}</span>${label}</button>`).join('')}</nav>`;
+         <span class="ic">${ic}</span>${label}${id === 'pedidos' && pendingBadge
+           ? `<span class="tab-badge">${pendingBadge}</span>` : ''}</button>`).join('')}</nav>`;
     document.querySelectorAll('[data-tab]').forEach(b =>
       b.onclick = () => { tab = b.dataset.tab; render(); });
   }
@@ -225,6 +354,8 @@ async function adminApp() {
       <input readonly value="${link}" onclick="this.select()">
       <button class="btn block" id="copy">Copiar enlace de clientes</button>
       ${bakery.whatsapp ? `<a class="btn wa block" href="https://wa.me/${esc(bakery.whatsapp.replace('+', ''))}" target="_blank">${waIcon} WhatsApp de la panadería: ${esc(bakery.whatsapp)}</a>` : '<p class="muted">Agrega tu número de WhatsApp en Ajustes.</p>'}
+      <button class="btn ghost block" id="alerts-on">🔔 Activar alertas con sonido</button>
+      <p class="muted">Con la aplicación abierta, cuando entre un pedido nuevo sonará una alerta y saldrá un aviso. Si aceptas las notificaciones del navegador, también te avisará aunque estés en otra pestaña.</p>
       </div>
       <div class="grid2">
         <div class="card"><div class="muted">Pedidos pendientes</div><div class="big">${s.pending_count}</div></div>
@@ -246,6 +377,12 @@ async function adminApp() {
           <span class="muted">${esc(o.date)} ${esc(o.time)}</span></span>
           <span class="badge b-${o.status}">${o.status}</span></div>`).join('')
         : '<p class="muted">Sin pedidos activos.</p>'}</div>`);
+    $('#alerts-on').onclick = async () => {
+      beep(2);
+      if ('Notification' in window && Notification.permission === 'default')
+        await Notification.requestPermission().catch(() => {});
+      banner('🔔 Alertas activadas');
+    };
     $('#copy').onclick = async () => {
       await navigator.clipboard.writeText(link).catch(() => {});
       $('#copy').textContent = '✅ Enlace copiado';
@@ -255,8 +392,8 @@ async function adminApp() {
   async function viewPedidos() {
     const { orders } = await api('/api/orders');
     const next = { pendiente: 'horneando', horneando: 'listo', listo: 'entregado' };
-    shell(`<h2>🧾 Pedidos</h2>` + (orders.length ? orders.map(o => `
-      <div class="card">
+    shell(`<h2>🧾 Pedidos</h2><div id="warn"></div>` + (orders.length ? orders.map(o => `
+      <div class="card" id="order-${o.id}">
         <div class="row"><b>#${o.id} ${esc(o.customer_name)}</b>
         <span class="badge b-${o.status}">${o.status}</span></div>
         <p class="muted">${o.source === 'chat' ? '💬 Por chat (Tu agente personal)' : '✍️ Manual'} ·
@@ -273,9 +410,19 @@ async function adminApp() {
           <button class="btn ghost small" data-pay="${o.id}">${o.payment === 'pagado' ? 'Marcar debe' : 'Marcar pagado'}</button>
           ${next[o.status] ? `<button class="btn small" data-next="${o.id}" data-to="${next[o.status]}">Pasar a ${next[o.status]}</button>` : ''}
           </span></div>
+        <div class="row"><span class="muted">Administrar</span><span>
+          <button class="btn ghost small" data-edit="${o.id}">✏️ Editar</button>
+          <button class="btn ghost small danger" data-del-order="${o.id}">🗑 Eliminar</button>
+        </span></div>
+        <div id="edit-${o.id}"></div>
       </div>`).join('') : '<div class="card muted">Todavía no hay pedidos. Comparte tu enlace de clientes desde Hoy.</div>'));
     document.querySelectorAll('[data-next]').forEach(b => b.onclick = async () => {
-      await api('/api/orders/' + b.dataset.next, { method: 'PATCH', body: { status: b.dataset.to } });
+      const r = await api('/api/orders/' + b.dataset.next,
+        { method: 'PATCH', body: { status: b.dataset.to } });
+      if (r.warnings && r.warnings.length)
+        banner('⚠️ ' + r.warnings.join(' · '));
+      else if (b.dataset.to === 'entregado')
+        banner('✅ Entregado. Ingredientes descontados del inventario.');
       render();
     });
     document.querySelectorAll('[data-pay]').forEach(b => b.onclick = async () => {
@@ -284,6 +431,57 @@ async function adminApp() {
         body: { payment: o.payment === 'pagado' ? 'pendiente' : 'pagado' } });
       render();
     });
+    document.querySelectorAll('[data-del-order]').forEach(b => b.onclick = async () => {
+      if (confirm('¿Eliminar este pedido para siempre?')) {
+        await api('/api/orders/' + b.dataset.delOrder, { method: 'DELETE' });
+        render();
+      }
+    });
+    document.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => {
+      const o = orders.find(x => x.id == b.dataset.edit);
+      const box = $('#edit-' + o.id);
+      box.innerHTML = `
+        <label>Cliente</label><input id="e-name-${o.id}" value="${esc(o.customer_name)}">
+        <div class="grid2"><div><label>Teléfono</label>
+        <input id="e-phone-${o.id}" value="${esc(o.phone)}"></div>
+        <div><label>Entrega</label><select id="e-ful-${o.id}">
+          <option value="retiro" ${o.fulfillment === 'retiro' ? 'selected' : ''}>Retiro</option>
+          <option value="delivery" ${o.fulfillment === 'delivery' ? 'selected' : ''}>Delivery</option>
+        </select></div></div>
+        <label>Dirección</label><input id="e-addr-${o.id}" value="${esc(o.address)}">
+        <div class="grid2"><div><label>Fecha</label>
+        <input id="e-date-${o.id}" value="${esc(o.date)}" placeholder="AAAA-MM-DD"></div>
+        <div><label>Hora</label><input id="e-time-${o.id}" value="${esc(o.time)}"></div></div>
+        <label>Productos (cantidad × precio)</label>
+        ${o.items.map((i, k) => `<div class="grid2">
+          <div><input id="e-item-name-${o.id}-${k}" value="${esc(i.product_name)}"></div>
+          <div class="grid2"><input id="e-item-qty-${o.id}-${k}" type="number" step="0.1" value="${i.qty}">
+          <input id="e-item-price-${o.id}-${k}" type="number" step="0.01" value="${i.price}"></div>
+        </div>`).join('')}
+        <label>Nota</label><input id="e-notes-${o.id}" value="${esc(o.notes)}">
+        <button class="btn block" id="e-save-${o.id}">Guardar cambios</button>
+        <button class="btn ghost block" id="e-cancel-${o.id}">Cancelar</button>`;
+      $('#e-cancel-' + o.id).onclick = () => { box.innerHTML = ''; };
+      $('#e-save-' + o.id).onclick = async () => {
+        const items = o.items.map((i, k) => ({
+          product_id: i.product_id,
+          name: $('#e-item-name-' + o.id + '-' + k).value,
+          qty: Number($('#e-item-qty-' + o.id + '-' + k).value) || 0,
+          price: Number($('#e-item-price-' + o.id + '-' + k).value) || 0,
+        })).filter(i => i.name && i.qty > 0);
+        await api('/api/orders/' + o.id, { method: 'PUT', body: {
+          customer_name: $('#e-name-' + o.id).value,
+          phone: $('#e-phone-' + o.id).value,
+          fulfillment: $('#e-ful-' + o.id).value,
+          address: $('#e-addr-' + o.id).value,
+          date: $('#e-date-' + o.id).value,
+          time: $('#e-time-' + o.id).value,
+          notes: $('#e-notes-' + o.id).value,
+          items } });
+        banner('✅ Pedido actualizado');
+        render();
+      };
+    });
   }
 
   async function viewChat() {
@@ -291,12 +489,19 @@ async function adminApp() {
     shell('<h2>💬 Conversaciones — Tu agente personal</h2>' +
       (conversations.length ? conversations.map(c => `
       <div class="card"><div class="row"><b>${esc(c.customer_name)}</b>
-      <span class="muted">Pedido #${c.order_id || '—'}</span></div>
+      <span><span class="muted">Pedido #${c.order_id || '—'}</span>
+      <button class="btn ghost small danger" data-del-conv="${c.id}">🗑 Eliminar</button></span></div>
       <div class="chat">${c.messages.map(m =>
         `<div class="msg ${m.sender === 'cliente' ? 'me' : 'bot'}">${esc(m.text)}</div>`).join('')}</div>
       <div class="chatbar"><input id="reply-${c.id}" placeholder="Responder como la panadería…">
       <button class="btn" data-reply="${c.id}">Enviar</button></div></div>`).join('')
       : '<div class="card muted">Aún no hay conversaciones. Cuando un cliente pida por el chat, aparecerá aquí.</div>'));
+    document.querySelectorAll('[data-del-conv]').forEach(b => b.onclick = async () => {
+      if (confirm('¿Eliminar esta conversación para siempre?')) {
+        await api('/api/conversations/' + b.dataset.delConv, { method: 'DELETE' });
+        render();
+      }
+    });
     document.querySelectorAll('[data-reply]').forEach(b => b.onclick = async () => {
       const input = $('#reply-' + b.dataset.reply);
       if (!input.value.trim()) return;
@@ -307,81 +512,396 @@ async function adminApp() {
   }
 
   async function viewInventario() {
-    const { products } = await api('/api/products');
+    const { products, categories = [] } = await api('/api/products');
     shell(`<h2>📦 Inventario</h2>
-      <div class="card"><h3>Agregar producto o ingrediente</h3>
-      <label>Nombre</label><input id="p-name" placeholder="Ej. Pan campesino / Harina">
+      <div class="card"><h3 id="p-title">Agregar elaborado, vívere o ingrediente</h3>
+      <label>Nombre</label><input id="p-name" placeholder="Ej. Cachito de jamón / Refresco 2L / Harina">
       <div class="grid2"><div><label>Tipo</label><select id="p-kind">
-        <option value="producto">Producto (se vende)</option>
-        <option value="ingrediente">Ingrediente</option></select></div>
-      <div><label>Unidad</label><input id="p-unit" value="unidad"></div></div>
-      <div class="grid2"><div><label>Costo $</label><input id="p-cost" type="number" step="0.01" value="0"></div>
-      <div><label>Precio $</label><input id="p-price" type="number" step="0.01" value="0"></div></div>
+        <option value="producto">🥐 Elaborado (con receta: pan, dulces, galletas, pan de jamón, cachitos…)</option>
+        <option value="vivere">🛒 Vívere / reventa (refresco, atún, helado, harina PAN, mayonesa…)</option>
+        <option value="preelaborado">🍯 Pre-elaborado (masa, relleno, sub-receta…)</option>
+        <option value="ingrediente">🧂 Ingrediente (harina, azúcar, sal, agua…)</option></select></div>
+      <div><label>Unidad</label><input id="p-unit" value="unidad" placeholder="unidad, kg, litro…"></div></div>
+      <div class="grid2"><div><label id="p-cost-label">Costo por unidad $</label>
+      <input id="p-cost" type="number" step="0.01" value="0">
+      <p class="muted" id="p-cost-help">Elaborado sin receta: costo manual. Con receta, el costo sale de los ingredientes.</p></div>
+      <div><label>Precio de venta $</label><input id="p-price" type="number" step="0.01" value="0">
+      <p class="muted" id="p-gain"></p></div></div>
       <div class="grid2"><div><label>Stock</label><input id="p-stock" type="number" step="0.1" value="0"></div>
       <div><label>Mínimo</label><input id="p-min" type="number" step="0.1" value="0"></div></div>
-      <button class="btn block" id="p-add">Agregar</button></div>` +
-      products.map(p => `<div class="card"><div class="row">
-        <span><b>${esc(p.name)}</b> <span class="muted">${p.kind}</span>
-        ${p.stock <= p.min_stock ? '<span class="badge b-low">Stock bajo</span>' : ''}</span>
+      <h3>🗺️ Mapa de compras</h3>
+      <div class="grid2"><div><label>Categoría</label>
+      <input id="p-category" list="cat-list" placeholder="Ej. Granos y cereales">
+      <datalist id="cat-list">${CATEGORY_SUGGESTIONS.map(c => `<option value="${c}">`).join('')}</datalist></div>
+      <div><label>Proveedor</label><input id="p-supplier" placeholder="Nombre del proveedor"></div></div>
+      <div class="grid2"><div><label>Cantidad de la presentación</label>
+      <input id="p-pack-qty" type="number" step="0.001" value="0" placeholder="Ej. 25 (saco) o 12 (bulto)"></div>
+      <div><label>Unidad de compra</label><select id="p-pack-unit">
+        <option value="">—</option><option value="kg">kg</option>
+        <option value="litro">litro</option><option value="unidad">unidad</option></select></div></div>
+      <div class="grid2"><div><label>Precio de compra de la presentación $</label>
+      <input id="p-pack-price" type="number" step="0.01" value="0"></div>
+      <div><label>% pérdida al limpiar/preparar (rendimiento)</label>
+      <input id="p-loss" type="number" step="0.1" min="0" max="95" value="0"></div></div>
+      <p class="muted" id="p-pack-help">Si llenas la presentación, el precio unitario se calcula solo: precio de la presentación ÷ cantidad.</p>
+      <button class="btn block" id="p-add">Agregar</button>
+      <button class="btn ghost block" id="p-cancel" hidden>Cancelar edición</button></div>` +
+      (categories.length ? `<div class="card"><label>Filtrar por categoría</label>
+        <select id="inv-cat"><option value="">Todas las categorías</option>
+        ${categories.map(c => `<option value="${esc(c)}" ${invCat === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+        </select></div>` : '') +
+      [['producto', '🥐 Elaborados de la panadería'], ['vivere', '🛒 Víveres (reventa)'],
+       ['preelaborado', '🍯 Pre-elaborados (sub-recetas)'],
+       ['ingrediente', '🧂 Ingredientes']].map(([kind, title]) => {
+        const list = products.filter(p => p.kind === kind && (!invCat || p.category === invCat));
+        if (!list.length) return '';
+        return `<h2>${title} (${list.length})</h2>` + list.map(p => `<div class="card"><div class="row">
+        <span><b>${esc(p.name)}</b>
+        ${p.stock <= p.min_stock ? '<span class="badge b-low">Stock bajo</span>' : ''}
+        ${p.loss ? '<span class="badge b-low">⚠️ PÉRDIDA</span>' : ''}</span>
         <span><button class="btn ghost small" data-adj="${p.id}" data-d="-1">−</button>
-        <b> ${p.stock} ${esc(p.unit)} </b>
-        <button class="btn ghost small" data-adj="${p.id}" data-d="1">+</button>
-        <button class="btn ghost small" data-del="${p.id}">🗑</button></span></div>
-        <p class="muted">Costo ${money(p.cost)} · Precio ${money(p.price)} · Mínimo ${p.min_stock}</p></div>`).join(''));
+        <b> ${Number(p.stock).toFixed(2).replace(/\.?0+$/, '')} ${esc(p.unit)} </b>
+        <button class="btn ghost small" data-adj="${p.id}" data-d="1">+</button></span></div>
+        <p class="muted">${p.kind === 'vivere'
+          ? `Compra al proveedor ${money(p.cost)} · Venta ${money(p.price)} ·
+             Ganancia <b class="${p.profit < 0 ? 'err' : 'ok'}">${money(p.profit)}</b> por unidad ·
+             Margen ${Math.round(p.margin_pct)}% · Mínimo ${p.min_stock}`
+          : p.recipe
+          ? `Costo real por receta: <b>${money(p.real_cost)}</b> · Precio ${money(p.price)} ·
+             Ganancia ${money(p.profit)} · Mínimo ${p.min_stock}`
+          : `Costo ${money(p.cost)} · Precio ${money(p.price)} · Mínimo ${p.min_stock}`}</p>
+        <p class="muted">${semaforoBadge(p)}
+        ${p.category ? `🏷️ ${esc(p.category)} · ` : ''}${p.supplier ? `Proveedor: ${esc(p.supplier)} · ` : ''}
+        ${p.pack_qty > 0 ? `Presentación: ${p.pack_qty} ${esc(p.pack_unit || p.unit)} por ${money(p.pack_price)} → precio unitario <b>${money(p.unit_cost)}</b> · ` : ''}
+        ${p.loss_pct > 0 ? `Rendimiento ${Math.round(p.factor_rendimiento * 100)}% (pérdida ${p.loss_pct}%) → precio final utilizable <b>${money(p.usable_cost)}</b> · ` : ''}
+        ${p.kind === 'preelaborado' && p.recipe ? `Costo por ${esc(p.unit)}: <b>${money(p.real_cost)}</b> · ` : ''}
+        ${p.kind === 'vivere' && p.pack_qty > 0 ? `Ganancia por bulto: <b>${money(p.profit_bulto)}</b> · ` : ''}
+        ${p.price > 0 ? `Precio: ${money(p.price)}` : ''}</p>
+        <div class="row"><span class="muted">Administrar</span><span>
+          <button class="btn ghost small" data-edit-prod="${p.id}">✏️ Editar</button>
+          <button class="btn ghost small danger" data-del="${p.id}">🗑 Eliminar</button>
+        </span></div></div>`).join('');
+      }).join(''));
+    // Etiquetas según el tipo elegido + ganancia automática del vívere
+    const kindHelp = () => {
+      const k = $('#p-kind').value;
+      $('#p-cost-label').textContent = k === 'vivere'
+        ? 'Precio de compra al proveedor $' : 'Costo por unidad $';
+      $('#p-cost-help').textContent = k === 'vivere'
+        ? 'Lo que le pagas al proveedor por cada unidad. La ganancia y el margen se calculan solos.'
+        : k === 'ingrediente'
+        ? 'Lo que cuesta 1 kg / 1 litro / 1 unidad del ingrediente.'
+        : 'Elaborado sin receta: costo manual. Con receta, el costo sale de los ingredientes.';
+      const cost = Number($('#p-cost').value) || 0, price = Number($('#p-price').value) || 0;
+      $('#p-gain').innerHTML = (k !== 'ingrediente' && price > 0)
+        ? (price <= cost
+          ? '<b class="err">⚠️ PÉRDIDA: vendes por debajo del costo</b>'
+          : `Ganancia <b class="ok">${money(price - cost)}</b> por unidad · Margen ${Math.round((price - cost) / price * 100)}%`)
+        : '';
+    };
+    const packHelp = () => {
+      const qty = Number($('#p-pack-qty').value) || 0;
+      const pp = Number($('#p-pack-price').value) || 0;
+      const loss = Math.min(95, Math.max(0, Number($('#p-loss').value) || 0));
+      if (qty > 0 && pp > 0) {
+        const unit = pp / qty;
+        $('#p-pack-help').innerHTML =
+          `Precio unitario automático: <b>${money(unit)}</b>` +
+          (loss > 0 ? ` · con ${loss}% de pérdida, precio final utilizable: <b>${money(unit / (1 - loss / 100))}</b>` : '');
+      } else {
+        $('#p-pack-help').textContent =
+          'Si llenas la presentación, el precio unitario se calcula solo: precio de la presentación ÷ cantidad.';
+      }
+    };
+    $('#p-kind').onchange = kindHelp;
+    $('#p-cost').oninput = kindHelp;
+    $('#p-price').oninput = kindHelp;
+    ['p-pack-qty', 'p-pack-price', 'p-loss'].forEach(id => $('#' + id).oninput = packHelp);
+    const invCatSel = $('#inv-cat');
+    if (invCatSel) invCatSel.onchange = () => { invCat = invCatSel.value; render(); };
+    kindHelp(); packHelp();
+    let editingId = null;
+    const form = () => ({
+      name: $('#p-name').value, kind: $('#p-kind').value, unit: $('#p-unit').value,
+      cost: $('#p-cost').value, price: $('#p-price').value,
+      stock: $('#p-stock').value, min_stock: $('#p-min').value,
+      category: $('#p-category').value, supplier: $('#p-supplier').value,
+      pack_qty: $('#p-pack-qty').value, pack_unit: $('#p-pack-unit').value,
+      pack_price: $('#p-pack-price').value, loss_pct: $('#p-loss').value });
     $('#p-add').onclick = async () => {
-      await api('/api/products', { method: 'POST', body: {
-        name: $('#p-name').value, kind: $('#p-kind').value, unit: $('#p-unit').value,
-        cost: $('#p-cost').value, price: $('#p-price').value,
-        stock: $('#p-stock').value, min_stock: $('#p-min').value } });
+      if (editingId)
+        await api('/api/products/' + editingId, { method: 'PUT', body: form() });
+      else
+        await api('/api/products', { method: 'POST', body: form() });
+      banner(editingId ? '✅ Cambios guardados' : '✅ Agregado');
       render();
     };
+    $('#p-cancel').onclick = () => render();
+    document.querySelectorAll('[data-edit-prod]').forEach(b => b.onclick = () => {
+      const p = products.find(x => x.id == b.dataset.editProd);
+      editingId = p.id;
+      $('#p-title').textContent = '✏️ Editando: ' + p.name;
+      $('#p-name').value = p.name; $('#p-kind').value = p.kind;
+      $('#p-unit').value = p.unit; $('#p-cost').value = p.cost;
+      $('#p-price').value = p.price; $('#p-stock').value = p.stock;
+      $('#p-min').value = p.min_stock;
+      $('#p-category').value = p.category || '';
+      $('#p-supplier').value = p.supplier || '';
+      $('#p-pack-qty').value = p.pack_qty || 0;
+      $('#p-pack-unit').value = p.pack_unit || '';
+      $('#p-pack-price').value = p.pack_price || 0;
+      $('#p-loss').value = p.loss_pct || 0;
+      $('#p-add').textContent = 'Guardar cambios';
+      $('#p-cancel').hidden = false;
+      kindHelp();
+      window.scrollTo(0, 0);
+    });
     document.querySelectorAll('[data-adj]').forEach(b => b.onclick = async () => {
       await api(`/api/products/${b.dataset.adj}/adjust`,
         { method: 'POST', body: { delta: Number(b.dataset.d) } });
       render();
     });
     document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
-      if (confirm('¿Eliminar este artículo?')) {
+      if (confirm('¿Eliminar este artículo para siempre?')) {
         await api('/api/products/' + b.dataset.del, { method: 'DELETE' }); render();
       }
     });
   }
 
   async function viewCostos() {
-    const { products } = await api('/api/products');
-    const sell = products.filter(p => p.kind === 'producto');
-    shell('<h2>💰 Costos y precios</h2>' + (sell.length ? sell.map(p => {
-      const profit = p.price - p.cost;
-      const margin = p.price > 0 ? Math.round(profit / p.price * 100) : 0;
-      const sug = m => p.cost > 0 ? money(p.cost / (1 - m)) : '—';
-      return `<div class="card"><div class="row"><b>${esc(p.name)}</b>
-        <span class="badge ${margin >= 40 ? 'b-pagado' : 'b-debe'}">Margen ${margin}%</span></div>
-        <div class="row"><span>Costo de producción</span><span>${money(p.cost)}</span></div>
+    const { products: allProducts, viveres: allViveres = [], preelaborados = [],
+            ingredients, summary = {}, categories = [] } = await api('/api/costs');
+    const products = allProducts.filter(p => !costosCat || p.category === costosCat);
+    const viveres = allViveres.filter(p => !costosCat || p.category === costosCat);
+    const preList = preelaborados.filter(p => !costosCat || p.category === costosCat);
+    shell('<h2>💰 Costos y precios</h2>' +
+      `<div class="grid2">
+        <div class="card"><div class="muted">Ganancia si vendes todo el stock de víveres</div>
+        <div class="big">${money(summary.viveres_stock_profit)}</div></div>
+        <div class="card"><div class="muted">Productos en pérdida</div>
+        <div class="big ${summary.loss_count ? 'err' : 'ok'}">${summary.loss_count || 0}</div></div>
+        <div class="card"><div class="muted">Margen promedio final</div>
+        <div class="big">${Math.round(summary.margen_promedio_final || 0)}%</div></div>
+        <div class="card"><div class="muted">🚦 Semáforo de costos</div>
+        <p>🟢 ${summary.semaforo?.verde || 0} &nbsp; 🟡 ${summary.semaforo?.amarillo || 0}
+        &nbsp; 🔴 ${summary.semaforo?.rojo || 0}</p>
+        <p class="muted">🟢 margen 30% o más · 🟡 10% a 29% · 🔴 menos de 10% o pérdida</p></div>
+      </div>` +
+      (categories.length ? `<div class="card"><label>Filtrar por categoría</label>
+        <select id="costos-cat"><option value="">Todas las categorías</option>
+        ${categories.map(c => `<option value="${esc(c)}" ${costosCat === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+        </select></div>` : '') +
+      '<h2>🥐 Elaborados (con receta)</h2>' +
+      '<div class="card"><p class="muted">Sirve para <b>todo lo elaborado</b>: pan, dulces, ' +
+      'galletas, pan de jamón, cachitos… El costo real sale de la <b>receta</b>: ' +
+      'ingredientes de la tanda (harina, azúcar, sal, agua…) + gas/luz, empaque y mano de obra, ' +
+      'dividido entre las unidades que salen, descontando la merma. Los ingredientes se ' +
+      'incorporan manualmente en Inventario y los cálculos son automáticos. Si cambia el ' +
+      'precio de un ingrediente, el costo se recalcula solo. Si el precio de venta no cubre ' +
+      'el costo, sale <b>⚠️ PÉRDIDA</b> en rojo.</p></div>' +
+      (products.length ? products.map(p => {
+      const d = p.cost_detail;
+      return `<div class="card ${p.loss ? 'loss-card' : ''}">
+        <div class="row"><b>${esc(p.name)}</b>
+        ${p.loss ? '<span class="badge b-low">⚠️ PÉRDIDA: vendes por debajo del costo</span>'
+                 : semaforoBadge(p)}</div>
+        ${p.category || p.supplier ? `<p class="muted">${p.category ? '🏷️ ' + esc(p.category) + ' · ' : ''}${p.supplier ? 'Proveedor: ' + esc(p.supplier) : ''}</p>` : ''}
+        ${d ? `
+        <p class="muted">Receta: tanda de ${d.yield_units} unidades · merma ${d.waste_pct}% ·
+        vendibles ${d.sellable_units.toFixed(1)}</p>
+        ${p.recipe.items.map(i => `<div class="row"><span>${esc(i.name)}
+          <span class="muted">${i.qty} ${esc(i.unit)} × ${money(i.unit_cost)}</span></span>
+          <span>${money(i.line_cost)}</span></div>`).join('')}
+        <div class="row"><span>Ingredientes de la tanda</span><span>${money(d.ingredient_cost_batch)}</span></div>
+        <div class="row"><span>Extras (gas/luz, empaque, mano de obra)</span><span>${money(d.extras_batch)}</span></div>
+        <div class="row"><span>Costo total de la tanda</span><b>${money(d.batch_cost)}</b></div>`
+        : '<p class="muted">Sin receta: se usa el costo manual. Agrega la receta (pan, dulces, galletas, pan de jamón, cachitos…) para el costo real.</p>'}
+        <div class="row"><span>Costo real por unidad</span><b>${money(p.real_cost)}</b></div>
         <div class="row"><span>Precio de venta</span><span>${money(p.price)}</span></div>
-        <div class="row"><span>Ganancia por unidad</span><b>${money(profit)}</b></div>
-        <p class="muted">Precio sugerido: margen 30% → ${sug(.3)} · 40% → ${sug(.4)} · 50% → ${sug(.5)}</p></div>`;
-    }).join('') : '<div class="card muted">Agrega productos con costo y precio en Inventario.</div>'));
+        <div class="row"><span>Ganancia por unidad</span>
+          <b class="${p.profit < 0 ? 'err' : 'ok'}">${money(p.profit)}</b></div>
+        <p class="muted">Precio sugerido: margen 30% → ${money(p.suggested[30])} ·
+        40% → ${money(p.suggested[40])} · 50% → ${money(p.suggested[50])}</p>
+        <div class="row"><span class="muted">Receta</span><span>
+          <button class="btn ghost small" data-recipe="${p.id}">🧾 ${p.recipe ? 'Editar receta' : 'Agregar receta'}</button>
+          ${p.recipe ? `<button class="btn ghost small danger" data-del-recipe="${p.id}">🗑 Quitar receta</button>` : ''}
+        </span></div>
+        <div id="recipe-${p.id}"></div>
+      </div>`;
+    }).join('') : '<div class="card muted">Agrega elaborados en Inventario y los ingredientes con su costo por kg/litro.</div>') +
+      '<h2>🍯 Pre-elaborados (sub-recetas)</h2>' +
+      '<div class="card"><p class="muted">Preparaciones base (masa, relleno…) con su propia ' +
+      'receta. Se usan como ingrediente en el producto final y su costo se suma solo.</p></div>' +
+      (preList.length ? preList.map(p => `<div class="card">
+        <div class="row"><b>🍯 ${esc(p.name)}</b><span class="muted">${esc(p.category || '')}</span></div>
+        ${p.cost_detail ? `<p class="muted">Tanda de ${p.cost_detail.yield_units} ${esc(p.unit)} ·
+        costo tanda ${money(p.cost_detail.batch_cost)}</p>
+        ${p.recipe.items.map(i => `<div class="row"><span>${esc(i.name)}
+          <span class="muted">${i.qty} ${esc(i.unit)} × ${money(i.unit_cost)}</span></span>
+          <span>${money(i.line_cost)}</span></div>`).join('')}`
+        : '<p class="muted">Sin receta todavía.</p>'}
+        <div class="row"><span>Costo por ${esc(p.unit)}</span><b>${money(p.real_cost)}</b></div>
+        ${p.loss_pct > 0 ? `<div class="row"><span>Precio final utilizable (rendimiento ${Math.round(p.factor_rendimiento * 100)}%)</span><b>${money(p.usable_cost)}</b></div>` : ''}
+        <div class="row"><span class="muted">Receta</span><span>
+          <button class="btn ghost small" data-recipe="${p.id}">🧾 ${p.recipe ? 'Editar receta' : 'Agregar receta'}</button>
+          ${p.recipe ? `<button class="btn ghost small danger" data-del-recipe="${p.id}">🗑 Quitar receta</button>` : ''}
+        </span></div>
+        <div id="recipe-${p.id}"></div>
+      </div>`).join('')
+      : '<div class="card muted">Todavía no hay pre-elaborados. Agrégalos en Inventario como tipo «Pre-elaborado».</div>') +
+      '<h2>🛒 Víveres (reventa)</h2>' +
+      '<div class="card"><p class="muted">Lo que compras a un proveedor y revendes: refresco, ' +
+      'harinas, atún, helado, mantequilla, harina PAN, harina de trigo, mayonesa… Pones el ' +
+      '<b>precio de compra al proveedor</b> y el <b>precio de venta</b> en Inventario, y la ' +
+      'ganancia por unidad y el margen se calculan solos.</p></div>' +
+      (viveres.length ? viveres.map(p => `<div class="card ${p.loss ? 'loss-card' : ''}">
+        <div class="row"><b>🛒 ${esc(p.name)}</b>
+        ${p.loss ? '<span class="badge b-low">⚠️ PÉRDIDA: vendes por debajo de la compra</span>'
+                 : semaforoBadge(p)}</div>
+        ${p.category || p.supplier ? `<p class="muted">${p.category ? '🏷️ ' + esc(p.category) + ' · ' : ''}${p.supplier ? 'Proveedor: ' + esc(p.supplier) : ''}</p>` : ''}
+        <div class="row"><span>Compra al proveedor</span><span>${money(p.cost)}</span></div>
+        <div class="row"><span>Precio de venta</span><span>${money(p.price)}</span></div>
+        <div class="row"><span>Ganancia por unidad</span>
+          <b class="${p.profit < 0 ? 'err' : 'ok'}">${money(p.profit)}</b></div>
+        <div class="row"><span>Stock</span><span>${p.stock} ${esc(p.unit)}
+          ${p.stock <= p.min_stock ? '<span class="badge b-low">Stock bajo</span>' : ''}</span></div>
+        ${p.pack_qty > 0 ? `<div class="row"><span>Presentación / bulto</span>
+          <span>${p.pack_qty} ${esc(p.pack_unit || p.unit)} · compra ${money(p.pack_price)} · venta ${money(p.sale_bulto)}</span></div>
+        <div class="row"><span>Ganancia por bulto</span>
+          <b class="${p.profit_bulto < 0 ? 'err' : 'ok'}">${money(p.profit_bulto)}</b></div>` : ''}
+        <div class="row"><span>Ganancia si vendes todo el stock</span>
+          <b class="${p.stock_profit < 0 ? 'err' : 'ok'}">${money(p.stock_profit)}</b></div>
+        <p class="muted">Precio sugerido: margen 30% → ${money(p.suggested[30])} ·
+        40% → ${money(p.suggested[40])} · 50% → ${money(p.suggested[50])}</p>
+        <div class="row"><span class="muted">Editar compra, venta o stock en Inventario</span><span>
+          <button class="btn ghost small danger" data-del-vivere="${p.id}">🗑 Eliminar</button>
+        </span></div>
+      </div>`).join('')
+      : '<div class="card muted">Todavía no hay víveres. Agrégalos en Inventario como tipo «Vívere / reventa».</div>'));
+    const costosCatSel = $('#costos-cat');
+    if (costosCatSel) costosCatSel.onchange = () => { costosCat = costosCatSel.value; render(); };
+    document.querySelectorAll('[data-del-vivere]').forEach(b => b.onclick = async () => {
+      if (confirm('¿Eliminar este vívere para siempre?')) {
+        await api('/api/products/' + b.dataset.delVivere, { method: 'DELETE' });
+        render();
+      }
+    });
+    document.querySelectorAll('[data-del-recipe]').forEach(b => b.onclick = async () => {
+      if (confirm('¿Quitar la receta? El costo volverá al manual.')) {
+        await api(`/api/products/${b.dataset.delRecipe}/recipe`, { method: 'DELETE' });
+        render();
+      }
+    });
+    document.querySelectorAll('[data-recipe]').forEach(b => b.onclick = () => {
+      const p = [...products, ...preList].find(x => x.id == b.dataset.recipe);
+      const box = $('#recipe-' + p.id);
+      const recipeIngredients = [...ingredients,
+        ...preelaborados.filter(x => x.id !== p.id)];
+      if (!recipeIngredients.length) {
+        box.innerHTML = '<p class="err">Primero agrega ingredientes en Inventario ' +
+          '(tipo Ingrediente: harina, azúcar, sal, agua…, con su costo por kg o litro).</p>';
+        return;
+      }
+      const cur = {};
+      if (p.recipe) p.recipe.items.forEach(i => { cur[i.ingredient_id] = i.qty; });
+      box.innerHTML = `
+        <h3>🧾 Receta de ${esc(p.name)} (una tanda)</h3>
+        ${recipeIngredients.map(ing => `<div class="grid2">
+          <div><label>${ing.kind === 'preelaborado' ? '🍯 ' : ''}${esc(ing.name)} <span class="muted">(${money(ing.usable_cost ?? ing.cost)}/${esc(ing.unit)})</span></label></div>
+          <div><input id="r-qty-${p.id}-${ing.id}" type="number" step="0.001" min="0"
+            value="${cur[ing.id] ?? ''}" placeholder="Cantidad en ${esc(ing.unit)}"></div>
+        </div>`).join('')}
+        <div class="grid2">
+          <div><label>Unidades que salen por tanda</label>
+          <input id="r-yield-${p.id}" type="number" step="0.1" min="0.1"
+            value="${p.recipe ? p.recipe.yield_units : 1}"></div>
+          <div><label>Merma / pérdida %</label>
+          <input id="r-waste-${p.id}" type="number" step="0.1" min="0" max="95"
+            value="${p.recipe ? p.recipe.waste_pct : 0}"></div>
+        </div>
+        <div class="grid2">
+          <div><label>Gas / electricidad por tanda $</label>
+          <input id="r-gas-${p.id}" type="number" step="0.01"
+            value="${p.recipe ? p.recipe.extra_gas : 0}"></div>
+          <div><label>Empaque por tanda $</label>
+          <input id="r-pack-${p.id}" type="number" step="0.01"
+            value="${p.recipe ? p.recipe.extra_packaging : 0}"></div>
+        </div>
+        <div class="grid2">
+          <div><label>Mano de obra por tanda $</label>
+          <input id="r-labor-${p.id}" type="number" step="0.01"
+            value="${p.recipe ? p.recipe.extra_labor : 0}"></div>
+          <div><label>Otros gastos por tanda $</label>
+          <input id="r-other-${p.id}" type="number" step="0.01"
+            value="${p.recipe ? p.recipe.extra_other : 0}"></div>
+        </div>
+        <button class="btn block" id="r-save-${p.id}">Guardar receta y calcular costo</button>
+        <button class="btn ghost block" id="r-cancel-${p.id}">Cancelar</button>`;
+      $('#r-cancel-' + p.id).onclick = () => { box.innerHTML = ''; };
+      $('#r-save-' + p.id).onclick = async () => {
+        const items = recipeIngredients
+          .map(ing => ({ ingredient_id: ing.id,
+                         qty: Number($('#r-qty-' + p.id + '-' + ing.id).value) || 0 }))
+          .filter(i => i.qty > 0);
+        await api(`/api/products/${p.id}/recipe`, { method: 'PUT', body: {
+          yield_units: Number($('#r-yield-' + p.id).value) || 1,
+          waste_pct: Number($('#r-waste-' + p.id).value) || 0,
+          extra_gas: Number($('#r-gas-' + p.id).value) || 0,
+          extra_packaging: Number($('#r-pack-' + p.id).value) || 0,
+          extra_labor: Number($('#r-labor-' + p.id).value) || 0,
+          extra_other: Number($('#r-other-' + p.id).value) || 0,
+          items } });
+        banner('✅ Receta guardada, costo recalculado');
+        render();
+      };
+    });
   }
 
   async function viewClientes() {
     const { customers } = await api('/api/customers');
     shell(`<h2>👥 Clientes</h2>
-      <div class="card"><h3>Agregar cliente</h3>
+      <div class="card"><h3 id="c-title">Agregar cliente</h3>
       <label>Nombre</label><input id="c-name">
       <label>Teléfono</label><input id="c-phone">
       <label>Dirección</label><input id="c-address">
-      <button class="btn block" id="c-add">Agregar</button></div>` +
+      <button class="btn block" id="c-add">Agregar</button>
+      <button class="btn ghost block" id="c-cancel" hidden>Cancelar edición</button></div>` +
       customers.map(c => `<div class="card"><div class="row"><b>${esc(c.name)}</b>
         ${c.debt > 0 ? `<span class="badge b-debe">Debe ${money(c.debt)}</span>` : ''}</div>
         <p class="muted">${esc(c.phone)} ${esc(c.address)}<br>
         ${c.orders_count} pedidos · Comprado ${money(c.total_bought)}</p>
+        <div class="row"><span>
         ${c.phone ? `<a class="btn wa small" target="_blank" href="https://wa.me/${esc(c.phone.replace(/[^0-9]/g, ''))}">${waIcon} WhatsApp</a>` : ''}
-        </div>`).join(''));
+        </span><span>
+          <button class="btn ghost small" data-edit-cust="${c.id}">✏️ Editar</button>
+          <button class="btn ghost small danger" data-del-cust="${c.id}">🗑 Eliminar</button>
+        </span></div></div>`).join(''));
+    let editingId = null;
     $('#c-add').onclick = async () => {
-      await api('/api/customers', { method: 'POST', body: {
-        name: $('#c-name').value, phone: $('#c-phone').value, address: $('#c-address').value } });
+      const body = { name: $('#c-name').value, phone: $('#c-phone').value,
+                     address: $('#c-address').value };
+      if (editingId) await api('/api/customers/' + editingId, { method: 'PUT', body });
+      else await api('/api/customers', { method: 'POST', body });
+      banner(editingId ? '✅ Cliente actualizado' : '✅ Cliente agregado');
       render();
     };
+    $('#c-cancel').onclick = () => render();
+    document.querySelectorAll('[data-edit-cust]').forEach(b => b.onclick = () => {
+      const c = customers.find(x => x.id == b.dataset.editCust);
+      editingId = c.id;
+      $('#c-title').textContent = '✏️ Editando: ' + c.name;
+      $('#c-name').value = c.name; $('#c-phone').value = c.phone;
+      $('#c-address').value = c.address;
+      $('#c-add').textContent = 'Guardar cambios';
+      $('#c-cancel').hidden = false;
+      window.scrollTo(0, 0);
+    });
+    document.querySelectorAll('[data-del-cust]').forEach(b => b.onclick = async () => {
+      if (confirm('¿Eliminar este cliente para siempre? Sus pedidos quedan guardados.')) {
+        await api('/api/customers/' + b.dataset.delCust, { method: 'DELETE' });
+        render();
+      }
+    });
   }
 
   function viewAjustes() {
@@ -390,16 +910,38 @@ async function adminApp() {
       <input id="s-name" value="${esc(bakery.name)}">
       <label>Número de WhatsApp (con código de país)</label>
       <input id="s-wa" value="${esc(bakery.whatsapp)}" placeholder="+58 414 1234567">
+      <h3>💵 Tasa del dólar (bolívares)</h3>
+      <p class="muted">La tasa BCV oficial se actualiza sola cada día
+      ${bakery.rate?.bcv_automatica ? `(hoy: <b>$1 = ${bsFmt(bakery.rate.bcv_automatica)}</b>${bakery.rate.fecha ? ', ' + new Date(bakery.rate.fecha).toLocaleDateString('es-VE') : ''})` : ''}.
+      Todos los precios, costos, ganancias y pedidos se muestran en $ y en Bs.
+      Si quieres mandar tú, escribe una tasa manual; deja 0 para usar la automática.</p>
+      <div class="grid2"><div><label>Tasa BCV manual (0 = automática)</label>
+      <input id="s-tasa-bcv" type="number" step="0.01" value="${bakery.tasa_bcv || 0}"></div>
+      <div><label>Tasa variante manual (0 = automática${bakery.rate?.variante_automatica ? ': ' + bsFmt(bakery.rate.variante_automatica) : ''})</label>
+      <input id="s-tasa-variante" type="number" step="0.01" value="${bakery.tasa_variante || 0}"></div></div>
       <button class="btn block" id="s-save">Guardar</button>
       <p class="ok" id="s-msg"></p></div>
       <div class="card"><h3>Enlace de clientes</h3>
       <input readonly value="${location.origin}/p/${bakery.slug}" onclick="this.select()">
       <p class="muted">Ese enlace es el que compartes. Cada cliente lo agrega como icono en su teléfono.</p></div>
+      <div class="card"><h3>🔔 Alertas</h3>
+      <p class="muted">Sonido y aviso cuando entra un pedido nuevo, con la aplicación abierta.
+      Acepta las notificaciones del navegador para que te avise aunque estés en otra pestaña.</p>
+      <button class="btn block" id="alerts-on">Activar alertas con sonido</button></div>
       <button class="btn ghost block" id="logout">Cerrar sesión</button>`);
     $('#s-save').onclick = async () => {
       bakery = (await api('/api/settings', { method: 'PUT',
-        body: { name: $('#s-name').value, whatsapp: $('#s-wa').value } })).bakery;
+        body: { name: $('#s-name').value, whatsapp: $('#s-wa').value,
+                tasa_bcv: Number($('#s-tasa-bcv').value) || 0,
+                tasa_variante: Number($('#s-tasa-variante').value) || 0 } })).bakery;
+      RATE_BCV = bakery.rate ? bakery.rate.tasa_bcv : RATE_BCV;
       $('#s-msg').textContent = '✅ Guardado';
+    };
+    $('#alerts-on').onclick = async () => {
+      beep(2);
+      if ('Notification' in window && Notification.permission === 'default')
+        await Notification.requestPermission().catch(() => {});
+      banner('🔔 Alertas activadas');
     };
     $('#logout').onclick = async () => {
       await api('/api/logout', { method: 'POST' }); location.reload();

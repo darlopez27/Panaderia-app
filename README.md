@@ -85,3 +85,52 @@ npm test
 - `render.yaml` — despliegue en Render con un clic (Blueprint).
 - `test/smoke.mjs` — prueba automática: registro, producto, pedido del
   cliente por el chat, aparición en el panel y aislamiento entre panaderías.
+
+## Elaborados, víveres, costos, edición y alertas
+
+- **Tres tipos en Inventario:** 🥐 *Elaborado* (todo lo que se hace en la
+  panadería: pan, dulces, galletas, pan de jamón, cachitos…), 🛒 *Vívere /
+  reventa* (refresco, harinas, atún, helado, mantequilla, harina PAN, harina
+  de trigo, mayonesa…) y 🧂 *Ingrediente* (harina, azúcar, sal, agua…).
+- **Víveres:** se pone el precio de compra al proveedor y el precio de venta;
+  ganancia por unidad, margen %, precios sugeridos 30/40/50%, ganancia si se
+  vende todo el stock y alerta **PÉRDIDA** se calculan solos. El chat vende
+  elaborados y víveres; al entregar se descuenta el stock del vívere.
+
+- **Receta por producto** (Costos → Agregar receta): ingredientes por tanda
+  (con su costo por kg/litro desde Inventario), unidades que salen, merma %,
+  gas/luz, empaque, mano de obra y otros. Costo por unidad =
+  (ingredientes + extras) ÷ (unidades × (1 − merma%)). Muestra ganancia,
+  margen, precios sugeridos 30/40/50% y alerta roja **PÉRDIDA** si el precio
+  no cubre el costo. Si cambia el costo de un ingrediente, todo se recalcula.
+  Sin receta se usa el costo manual.
+- **Descuento al entregar:** al pasar un pedido a *entregado* se descuentan
+  los ingredientes de la receta del elaborado y el stock del vívere (una sola
+  vez) y avisa si falta stock.
+- **Editar y eliminar** en Pedidos, Clientes, Conversaciones, Inventario y
+  recetas, con confirmación.
+- **Alertas:** con el panel abierto, un pedido nuevo suena (3 pitidos), sale
+  aviso visual y marca la pestaña Pedidos. Botón «Activar alertas con sonido»
+  en Hoy/Ajustes para aceptar notificaciones del navegador. Al cliente, con su
+  chat abierto, le llega mensaje + sonido cuando el pedido pasa a horneando,
+  listo o entregado, o cuando la panadería responde.
+- **Limitación honesta:** si la aplicación está cerrada no hay aviso (eso
+  requiere notificaciones push del servidor, no incluido en esta versión).
+
+## Mejoras de las plantillas de costeo + bolívares BCV
+
+- **Mapa de compras:** proveedor, categoría, presentación (cantidad +
+  unidad de compra kg/litro/unidad) y precio de la presentación; el
+  precio unitario se calcula solo.
+- **Factor de rendimiento:** % de pérdida al limpiar/preparar cada
+  ingrediente; el precio final utilizable entra en las recetas.
+- **Pre-elaborados:** sub-recetas (masa, relleno) con su receta, usable
+  como ingrediente del producto final; el costo se suma solo.
+- **Categorías** con lista sugerida y filtro en Inventario y Costos.
+- **Semáforo de costos:** 🟢 margen 30% o más · 🟡 10% a 29% ·
+  🔴 menos de 10% o pérdida.
+- **Bolívares:** barra fija con la tasa BCV oficial automática
+  (dolarapi.com, se revisa cada 6 horas y queda guardada la última
+  conocida) y la variante; todos los montos se muestran en $ y Bs.
+  En Ajustes se puede poner tasa manual (0 = automática).
+- **Ganancia por bulto** en víveres y **margen promedio final** en Costos.
