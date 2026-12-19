@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: panaderia-app
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: panaderia-db
+          property: connectionString
+
+databases:
+  - name: panaderia-db
+    plan: free
+    databaseName: panaderia
+    user: panaderia
