@@ -114,6 +114,9 @@ async function initDb() {
     'ALTER TABLE bakeries ADD COLUMN oh_otros REAL DEFAULT 0',
     'ALTER TABLE bakeries ADD COLUMN oh_unidades_mes REAL DEFAULT 0',
     'ALTER TABLE bakeries ADD COLUMN target_margin_pct REAL DEFAULT 40',
+    // Ficha técnica de costeo: descripción del proceso y meta CMV
+    "ALTER TABLE recipes ADD COLUMN description TEXT DEFAULT ''",
+    'ALTER TABLE recipes ADD COLUMN target_cmv_pct REAL DEFAULT 0',
   ]) { try { await db.run(alter); } catch {} }
 }
 
@@ -435,6 +438,7 @@ async function enrichedProducts(bakeryId) {
     p.direct_cost = p.real_cost - p.overhead_cost_unit;
     // Reventa: % de ganancia sobre el costo => precio automático.
     p.price_manual = p.price || 0;
+    p.price_defined = (p.price || 0) > 0 || (p.kind === 'vivere' && p.gain_pct > 0 && p.unit_cost > 0);
     if (p.kind === 'vivere' && p.gain_pct > 0 && p.unit_cost > 0)
       p.price = p.unit_cost * (1 + p.gain_pct / 100);
     p.profit = (p.price || 0) - p.real_cost;
@@ -453,6 +457,22 @@ async function enrichedProducts(bakeryId) {
     p.suggested_meta = p.real_cost > 0 && overhead.target_margin_pct < 100
       ? p.real_cost / (1 - overhead.target_margin_pct / 100) : 0;
     p.cmv_pct = p.price > 0 ? (p.real_cost / p.price) * 100 : 0;
+    // Ficha técnica (FT Producto Final): meta CMV, precio sugerido,
+    // utilidad bruta, margen de contribución y semáforo por CMV.
+    p.description = p.recipe ? (p.recipe.description || '') : '';
+    p.target_cmv_pct = p.recipe && p.recipe.target_cmv_pct > 0
+      ? p.recipe.target_cmv_pct : Math.max(0, 100 - overhead.target_margin_pct);
+    p.suggested_meta_cmv = p.real_cost > 0 && p.target_cmv_pct > 0
+      ? p.real_cost / (p.target_cmv_pct / 100) : 0;
+    p.utilidad_bruta = p.profit;
+    p.margen_contribucion_pct = p.margin_pct;
+    p.cmv_actual_pct = p.cmv_pct;
+    p.semaforo_cmv = !(p.price > 0) ? null
+      : p.cmv_pct <= 35 ? 'verde' : p.cmv_pct < 40 ? 'amarillo' : 'rojo';
+    if (p.recipe && p.cost_detail)
+      for (const i of p.recipe.items)
+        i.cmv_pct = p.price > 0
+          ? (i.line_cost / p.cost_detail.sellable_units) / p.price * 100 : 0;
     p.price_bs_bcv = (p.price || 0) * tasaBcv;
     p.price_bs_variante = (p.price || 0) * tasaVariante;
     p.profit_bs_bcv = p.profit * tasaBcv;
@@ -532,12 +552,14 @@ app.put('/api/products/:id/recipe', auth, wrap(async (req, res) => {
   }
   const rows = await db.run(
     `INSERT INTO recipes (bakery_id,product_id,yield_units,waste_pct,
-       extra_gas,extra_packaging,extra_labor,extra_other)
-     VALUES (?,?,?,?,?,?,?,?) RETURNING id`,
+       extra_gas,extra_packaging,extra_labor,extra_other,description,target_cmv_pct)
+     VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id`,
     [req.bakeryId, productId, Math.max(0.0001, +r.yield_units || 1),
      Math.min(95, Math.max(0, +r.waste_pct || 0)),
      +r.extra_gas || 0, +r.extra_packaging || 0,
-     +r.extra_labor || 0, +r.extra_other || 0]);
+     +r.extra_labor || 0, +r.extra_other || 0,
+     String(r.description || '').slice(0, 4000),
+     Math.min(95, Math.max(0, +r.target_cmv_pct || 0))]);
   for (const i of items)
     await db.run('INSERT INTO recipe_items (recipe_id,ingredient_id,qty) VALUES (?,?,?)',
       [rows[0].id, Number(i.ingredient_id), +i.qty || 0]);
@@ -552,6 +574,21 @@ app.delete('/api/products/:id/recipe', auth, wrap(async (req, res) => {
     await db.run('DELETE FROM recipes WHERE id=?', [o.id]);
   }
   res.json({ ok: true });
+}));
+
+// Usar el precio sugerido (margen meta) como precio de venta del elaborado
+app.post('/api/products/:id/use-suggested-price', auth, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const products = await enrichedProducts(req.bakeryId);
+  const prod = products.find(x => x.id === id && x.kind === 'producto');
+  if (!prod) return res.status(404).json({ error: 'Producto no encontrado' });
+  if (!prod.recipe || !(prod.suggested_meta > 0))
+    return res.status(400).json({ error: 'Primero agrega la receta para calcular el costo y el precio sugerido' });
+  const price = Math.round((prod.suggested_meta_cmv || prod.suggested_meta) * 100) / 100;
+  await db.run('UPDATE products SET price=? WHERE id=? AND bakery_id=?',
+    [price, id, req.bakeryId]);
+  const updated = (await enrichedProducts(req.bakeryId)).find(x => x.id === id);
+  res.json({ ok: true, price, product: updated });
 }));
 
 const validKind = k => ['producto', 'vivere', 'ingrediente', 'preelaborado'].includes(k) ? k : 'producto';
@@ -910,7 +947,7 @@ app.post('/api/public/:slug/order', wrap(async (req, res) => {
   const items = [];
   for (const i of o.items) {
     const p = catalog.find(x => x.id === Number(i.product_id) &&
-      (x.kind === 'producto' || x.kind === 'vivere'));
+      (x.kind === 'producto' || x.kind === 'vivere') && x.price > 0);
     if (!p) return res.status(400).json({ error: 'Producto no válido' });
     items.push({ name: p.name, qty: Math.max(1, +i.qty || 1), price: p.price });
   }

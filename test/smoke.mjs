@@ -551,6 +551,59 @@ try {
     appJs.includes('Punto de venta') && appJs.includes('% de ganancia sobre el costo') &&
     appJs.includes('Precio de venta al público') && appJs.includes('CMV'));
 
+  // Flujo elaborado (pan francés): sin costo ni precio al crear,
+  // receta calcula costo, meta CMV sugiere precio, luego sale al menú.
+  const pf = await req('/api/products', { method: 'POST', cookie: cookieA,
+    body: { name: 'Pan francés', kind: 'producto', unit: 'unidad', cost: 0, price: 0,
+            category: 'Panadería', stock: 0, min_stock: 0 } });
+  check('elaborado se guarda con costo 0 y precio 0 (por definir)',
+    pf.status === 200 && pf.data.id > 0);
+  const pubPf0 = await req('/api/public/panaderia-la-espiga');
+  check('elaborado sin precio no sale en el menú del cliente',
+    !pubPf0.data.products.some(p => p.name === 'Pan francés'));
+  const harinaPf = await req('/api/products', { method: 'POST', cookie: cookieA,
+    body: { name: 'Harina pan francés', kind: 'ingrediente', unit: 'kg', cost: 1, price: 0 } });
+  const recPf = await req(`/api/products/${pf.data.id}/recipe`,
+    { method: 'PUT', cookie: cookieA, body: {
+      yield_units: 10, waste_pct: 0, target_cmv_pct: 50,
+      description: '1. Mezclar harina y agua. 2. Amasar. 3. Hornear.',
+      items: [{ ingredient_id: harinaPf.data.id, qty: 5 }] } });
+  // Directo: 5 kg x $1 / 10 = $0.50; fijos $0.20 => costo real $0.70
+  // Meta CMV 50% => precio sugerido $1.40
+  check('receta ficha técnica: costo $0.70, meta CMV 50% sugiere $1.40, descripción guardada',
+    Math.abs(recPf.data.product.real_cost - 0.7) < 0.001 &&
+    Math.abs(recPf.data.product.suggested_meta_cmv - 1.4) < 0.001 &&
+    recPf.data.product.target_cmv_pct === 50 &&
+    recPf.data.product.description.includes('Amasar') &&
+    recPf.data.product.price_defined === false);
+  const usePfB = await req(`/api/products/${pf.data.id}/use-suggested-price`,
+    { method: 'POST', cookie: regB.cookie, body: {} });
+  check('aislamiento: B no puede poner precio al elaborado de A', usePfB.status === 404);
+  const usePf = await req(`/api/products/${pf.data.id}/use-suggested-price`,
+    { method: 'POST', cookie: cookieA, body: {} });
+  check('usar precio sugerido: precio $1.40, utilidad bruta $0.70, margen contribución 50%',
+    Math.abs(usePf.data.price - 1.4) < 0.001 &&
+    Math.abs(usePf.data.product.utilidad_bruta - 0.7) < 0.001 &&
+    Math.abs(usePf.data.product.margen_contribucion_pct - 50) < 0.01 &&
+    Math.abs(usePf.data.product.cmv_actual_pct - 50) < 0.01 &&
+    usePf.data.product.semaforo_cmv === 'rojo' &&
+    Math.abs(usePf.data.product.recipe.items[0].cmv_pct - 35.714) < 0.01);
+  const pubPf = await req('/api/public/panaderia-la-espiga');
+  check('con precio puesto, el pan francés ya sale en el menú',
+    Math.abs(pubPf.data.products.find(p => p.name === 'Pan francés').price - 1.4) < 0.001);
+  check('frontend flujo elaborado: sin costo manual, receta guiada, precio por definir',
+    appJs.includes('El costo sale de la receta') &&
+    appJs.includes('Precio de venta $ (opcional por ahora)') &&
+    appJs.includes('Agregar receta ahora') &&
+    appJs.includes('Usar precio sugerido') &&
+    appJs.includes('Precio por definir') &&
+    appJs.includes('Agregar ingrediente que falta'));
+  check('frontend ficha técnica: meta CMV, descripción, utilidad bruta, margen contribución, semáforo CMV',
+    appJs.includes('Meta CMV') && appJs.includes('Descripción / receta del proceso') &&
+    appJs.includes('Utilidad bruta') && appJs.includes('Margen de contribución') &&
+    appJs.includes('Semáforo CMV') && appJs.includes('Ficha técnica producto final') &&
+    appJs.includes('Cantidad producida'));
+
   // Tasa automática: servidor aparte con fuente simulada tipo dolarapi
   const http = await import('http');
   const stub = http.createServer((rq, rs) => {
