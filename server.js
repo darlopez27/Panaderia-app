@@ -151,6 +151,9 @@ async function initDb() {
     'ALTER TABLE bakeries ADD COLUMN opex_promedio_diario REAL DEFAULT 0',
     'ALTER TABLE bakeries ADD COLUMN opex_venta_corregida INTEGER DEFAULT 0',
     "ALTER TABLE fichas ADD COLUMN terminado TEXT DEFAULT 'NO'",
+    // Chat del cliente en página aparte: token propio de la
+    // conversación, separado del pedido.
+    "ALTER TABLE conversations ADD COLUMN token TEXT DEFAULT ''",
   ]) { try { await db.run(alter); } catch {} }
 }
 
@@ -1207,17 +1210,61 @@ app.post('/api/public/:slug/order', wrap(async (req, res) => {
   if (!existing.length)
     await db.run('INSERT INTO customers (bakery_id,name,phone,address,created) VALUES (?,?,?,?,?)',
       [bakeryId, o.customer_name, o.phone || '', o.address || '', now()]);
-  // Conversación del chat
-  const convRows = await db.run(
-    'INSERT INTO conversations (bakery_id,order_id,customer_name,created) VALUES (?,?,?,?) RETURNING id',
-    [bakeryId, orderId, o.customer_name, now()]);
-  const msgs = Array.isArray(o.messages) ? o.messages.slice(-60) : [];
-  for (const m of msgs)
-    await db.run('INSERT INTO messages (conversation_id,sender,text,created) VALUES (?,?,?,?)',
-      [convRows[0].id, m.sender === 'bot' ? 'bot' : 'cliente', String(m.text).slice(0, 500), now()]);
+  // El pedido NO se mezcla con el chat: la conversación del cliente
+  // vive en su página aparte (ver /api/public/:slug/chat).
   const bk = await getBakery(bakeryId);
   const rate = effectiveRates(bk).tasa_bcv;
   res.json({ ok: true, order_id: orderId, total, total_bs: total * rate, rate, token });
+}));
+
+// ---------- Público: chat del cliente (página aparte) ----------
+// Conversación separada del pedido: el cliente la abre en su propia
+// pantalla, regresa al menú y la conversación queda guardada con un
+// token en su teléfono. La panadería responde desde la pestaña Chat.
+async function chatBakery(slug) {
+  const rows = await db.run('SELECT id FROM bakeries WHERE slug=?', [slug]);
+  return rows.length ? rows[0].id : null;
+}
+async function chatConversation(bakeryId, token) {
+  if (!token) return null;
+  const rows = await db.run(
+    'SELECT * FROM conversations WHERE bakery_id=? AND token=?',
+    [bakeryId, String(token)]);
+  return rows.length ? rows[0] : null;
+}
+async function chatMessages(convId) {
+  return (await db.run(
+    'SELECT id,sender,text,created FROM messages WHERE conversation_id=? ORDER BY id',
+    [convId])).filter(m => !(m.sender === 'panaderia' && isStatusText(m.text)));
+}
+// Abrir/recuperar la conversación (sin crearla hasta el primer mensaje
+// si solo se consulta con token válido ya existente).
+app.get('/api/public/:slug/chat', wrap(async (req, res) => {
+  const bakeryId = await chatBakery(req.params.slug);
+  if (!bakeryId) return res.status(404).json({ error: 'Panadería no encontrada' });
+  const conv = await chatConversation(bakeryId, req.query.token);
+  if (!conv) return res.json({ token: '', messages: [] });
+  res.json({ token: conv.token, customer_name: conv.customer_name,
+    messages: await chatMessages(conv.id) });
+}));
+app.post('/api/public/:slug/chat', wrap(async (req, res) => {
+  const bakeryId = await chatBakery(req.params.slug);
+  if (!bakeryId) return res.status(404).json({ error: 'Panadería no encontrada' });
+  const text = String((req.body || {}).text || '').trim().slice(0, 500);
+  if (!text) return res.status(400).json({ error: 'Escribe un mensaje' });
+  let conv = await chatConversation(bakeryId, (req.body || {}).token);
+  if (!conv) {
+    const token = crypto.randomBytes(18).toString('hex');
+    const name = String((req.body || {}).customer_name || 'Cliente').slice(0, 80);
+    const rows = await db.run(
+      'INSERT INTO conversations (bakery_id,order_id,customer_name,created,token) VALUES (?,?,?,?,?) RETURNING id',
+      [bakeryId, null, name, now(), token]);
+    conv = { id: rows[0].id, token, customer_name: name };
+  }
+  await db.run('INSERT INTO messages (conversation_id,sender,text,created) VALUES (?,?,?,?)',
+    [conv.id, 'cliente', text, now()]);
+  res.json({ ok: true, token: conv.token,
+    messages: await chatMessages(conv.id) });
 }));
 
 // El cliente solo consulta respuestas manuales de la panadería con su

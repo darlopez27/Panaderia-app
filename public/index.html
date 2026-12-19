@@ -10,13 +10,64 @@
 <link rel="apple-touch-icon" href="/icon-180.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Panadería">
+<style>
+/* Presentación al abrir: mismo fondo oscuro estilo pizarra de la
+   app, con productos de panadería animados y el nombre centrado. */
+html,body{background:#1c1917}
+#splash{position:fixed;inset:0;z-index:100;background:#1c1917;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:14px;text-align:center;padding:24px;transition:opacity .45s ease;
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+#splash.hide{opacity:0;pointer-events:none}
+#splash .splash-icons{display:flex;gap:18px;align-items:flex-end;color:#fff7ed}
+#splash .splash-icons svg{animation:splash-float 2.2s ease-in-out infinite;
+  opacity:0;animation-fill-mode:forwards}
+#splash .splash-icons svg:nth-child(1){animation-delay:.05s;color:#fbbf24}
+#splash .splash-icons svg:nth-child(2){animation-delay:.2s}
+#splash .splash-icons svg:nth-child(3){animation-delay:.35s;color:#fbbf24}
+#splash .splash-icons svg:nth-child(4){animation-delay:.5s}
+#splash .splash-icons svg:nth-child(5){animation-delay:.65s;color:#fbbf24}
+@keyframes splash-float{
+  0%{opacity:0;transform:translateY(18px) scale(.9)}
+  35%{opacity:1;transform:translateY(0) scale(1)}
+  65%{opacity:1;transform:translateY(-7px) scale(1)}
+  100%{opacity:1;transform:translateY(0) scale(1)}}
+#splash-name{font-family:Georgia,"Times New Roman",serif;font-size:30px;
+  font-weight:700;color:#fff7ed;text-align:center;margin:0;
+  animation:splash-name .8s ease .25s both}
+@keyframes splash-name{from{opacity:0;transform:translateY(10px)}
+  to{opacity:1;transform:none}}
+#splash .splash-tag{font-size:11px;letter-spacing:3px;color:#d6d3d1;
+  text-transform:uppercase;animation:splash-name .8s ease .45s both}
+@media (prefers-reduced-motion:reduce){
+  #splash .splash-icons svg,#splash-name,#splash .splash-tag{animation:none;opacity:1}}
+</style>
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+<div id="splash" aria-hidden="true">
+  <div class="splash-icons">
+    <svg width="52" height="52" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 38Q20 12 34 30Q48 12 58 38Q44 32 40 46Q32 38 24 46Q20 32 6 38Z"/></svg>
+    <svg width="72" height="72" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 42q0-20 24-20t24 20q0 9-12 9H20Q8 51 8 42Z"/><path d="M21 34l6 8M32 31l6 9M43 34l5 7"/></svg>
+    <svg width="56" height="56" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 52V36q20-9 40 0v16Z"/><path d="M12 36q7 7 13 0t13 0 14 0"/><path d="M32 28V18"/><circle cx="32" cy="14" r="4"/></svg>
+    <svg width="48" height="48" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M26 6h12M28 6v10l-5 12v28q0 5 5 5h8q5 0 5-5V28l-5-12V6"/><path d="M23 36h18M23 47h18"/></svg>
+    <svg width="52" height="52" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="32" cy="34" r="22"/><circle cx="24" cy="27" r="2.5"/><circle cx="39" cy="24" r="2.5"/><circle cx="34" cy="40" r="2.5"/><circle cx="22" cy="43" r="2.5"/></svg>
+  </div>
+  <h1 id="splash-name">Panadería</h1>
+  <div class="splash-tag">Panadería · Pastelería</div>
+</div>
 <div id="app"></div>
 <script src="/app.js"></script>
 <script>
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');
+window.addEventListener('load', () => {
+  setTimeout(() => {
+    const s = document.getElementById('splash');
+    if (!s) return;
+    s.classList.add('hide');
+    setTimeout(() => s.remove(), 500);
+  }, 1500);
+});
 </script>
 </body>
 </html>

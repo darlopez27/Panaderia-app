@@ -68,6 +68,10 @@ async function api(path, opts = {}) {
   if (!r.ok) throw new Error(data.error || 'Error');
   return data;
 }
+function setSplashName(name) {
+  const el = document.getElementById('splash-name');
+  if (el && name) el.textContent = name;
+}
 function headerHtml(name, extra = '') {
   return `<header class="top"><h1>${esc(name)}</h1>
     <div class="tagline">Panadería · Pastelería</div>${extra}</header>`;
@@ -207,43 +211,68 @@ async function customerChat(slug) {
     return;
   }
   document.title = bakery.name;
+  setSplashName(bakery.name);
   const order = { items: [], customer_name: '', phone: '', fulfillment: 'retiro',
     address: '', date: '', time: '', notes: '' };
-  const transcript = [];
   let selectedCat = null;
   let reuseData = false;
+  // Dos pantallas separadas: el menú/pedido y el chat. El chat no se
+  // cruza con la información del pedido; al regresar al menú, la
+  // conversación queda guardada y sigue ahí al volver a abrirla.
   app.innerHTML = `
-    ${headerHtml(bakery.name, '<div class="install-slot" id="install-slot"></div>')}
-    ${rateBar(rates)}
-    <div class="wrap customer-wrap">
-      <h2 style="text-align:center">¿Qué quieres pedir hoy?</h2>
-      <div id="menu"></div>
-      <div id="cart"></div>
-      <div class="chat" id="chat"></div>
-      <div id="controls"></div>
+    <div id="screen-menu">
+      ${headerHtml(bakery.name, '<div class="install-slot" id="install-slot"></div>')}
+      ${rateBar(rates)}
+      <div class="wrap customer-wrap">
+        <h2 style="text-align:center">¿Qué quieres pedir hoy?</h2>
+        <div id="menu"></div>
+        <div id="cart"></div>
+        <div class="card" id="flow" hidden>
+          <div id="flow-prompt" class="flow-prompt"></div>
+          <div id="controls"></div>
+        </div>
+        <button class="btn ghost block" id="open-chat">Chat con la panadería</button>
+      </div>
+    </div>
+    <div id="screen-chat" hidden>
+      ${headerHtml(bakery.name)}
+      <div class="wrap customer-wrap">
+        <h2 style="text-align:center">Chat</h2>
+        <div class="card chat-card">
+          <div class="chat" id="chat"></div>
+          <input id="chat-msg" placeholder="Escribe tu mensaje">
+          <div class="flow-actions">
+            <button class="btn back" id="chat-regresar">← Regresar</button>
+            <button class="btn accent" id="chat-enviar">Enviar</button>
+          </div>
+          <div class="err" id="chat-err"></div>
+        </div>
+      </div>
     </div>`;
   showInstallBtn();
   checkInstalledRelatedApps();
-  const chat = $('#chat'), controls = $('#controls');
+  const controls = $('#controls');
   const scroll = () => window.scrollTo(0, document.body.scrollHeight);
-  function say(text, who = 'bot') {
-    transcript.push({ sender: who === 'bot' ? 'bot' : 'cliente', text });
-    const d = document.createElement('div');
-    d.className = 'msg ' + (who === 'bot' ? 'msg-panaderia msg-theirs' : 'msg-cliente msg-mine');
-    d.textContent = text;
-    chat.appendChild(d); scroll();
+  // Las preguntas del pedido van en su tarjeta, no en el chat.
+  function say(text) {
+    $('#flow').hidden = false;
+    $('#flow-prompt').textContent = text;
+    scroll();
   }
+  function hideFlow() { $('#flow').hidden = true; controls.innerHTML = ''; }
   function chips(options, backFn = null) {
-    controls.innerHTML = '<div class="chips"></div><div class="err" id="flow-err"></div>';
+    controls.innerHTML = '<div class="chips"></div>' +
+      (backFn ? '<div class="flow-actions">' +
+        '<button class="btn back" id="flow-back">← Atrás</button></div>' : '') +
+      '<div class="err" id="flow-err"></div>';
     const box = controls.firstChild;
-    const add = (label, fn, cls = 'chip') => {
+    options.forEach(([label, fn]) => {
       const b = document.createElement('button');
-      b.className = cls; b.textContent = label;
+      b.className = 'chip'; b.textContent = label;
       b.onclick = () => { controls.innerHTML = ''; fn(); };
       box.appendChild(b);
-    };
-    if (backFn) add('← Atrás', backFn, 'chip chip-back');
-    options.forEach(([label, fn]) => add(label, fn));
+    });
+    if (backFn) $('#flow-back').onclick = () => { controls.innerHTML = ''; backFn(); };
     scroll();
   }
   function flowError(text, input) {
@@ -254,10 +283,12 @@ async function customerChat(slug) {
     scroll();
   }
   function askText(placeholder, fn, optional = false, type = 'text', backFn = null, prefill = '') {
-    controls.innerHTML = `<div class="chatbar">
-      ${backFn ? '<button class="btn ghost" id="chat-back">← Atrás</button>' : ''}
+    controls.innerHTML = `
       <input id="chat-input" type="${type}" placeholder="${esc(placeholder)}" value="${esc(prefill)}">
-      <button class="btn accent" id="chat-send">Enviar</button></div>
+      <div class="flow-actions">
+        ${backFn ? '<button class="btn back" id="chat-back">← Atrás</button>' : ''}
+        <button class="btn accent" id="chat-send">Enviar</button>
+      </div>
       <div class="err" id="flow-err"></div>`;
     const input = $('#chat-input');
     input.focus();
@@ -292,8 +323,10 @@ async function customerChat(slug) {
         <b>${money(i.qty * i.price)}</b></span></div>`).join('')}
       <div class="row total-row"><b>Total</b><b>${money(total)}</b></div>
       <div class="err" id="flow-err"></div>
-      <button class="btn accent block" id="cart-confirm">Confirmar pedido</button>
-      <button class="btn ghost block" id="cart-back">← Atrás, seguir viendo el menú</button></div>`;
+      <div class="flow-actions">
+        <button class="btn back" id="cart-back">← Atrás</button>
+        <button class="btn accent" id="cart-confirm">Confirmar pedido</button>
+      </div></div>`;
     const changeQty = (id, delta) => {
       const i = order.items.find(x => x.product_id === id);
       if (!i) return;
@@ -329,7 +362,7 @@ async function customerChat(slug) {
       </button>`).join('') + '</div>';
     if (selectedCat) {
       const list = products.filter(p => p.menu_category === selectedCat);
-      html += `<button class="btn ghost small" id="menu-back">← Atrás</button><div class="cat-head">${categoryIcon(selectedCat, 34)}<h2>${esc(selectedCat)}</h2></div>
+      html += `<div class="cat-head">${categoryIcon(selectedCat, 34)}<h2>${esc(selectedCat)}</h2></div>
         <div class="grid2">` + list.map(p => `
         <div class="product-card">${categoryIcon(selectedCat, 40)}
           <h3>${esc(p.name)}</h3>
@@ -337,7 +370,9 @@ async function customerChat(slug) {
           <div class="price-pill">${p.presentation ? esc(p.presentation) + ' — ' : ''}${money(p.price)}</div>
           ${cartQty(p.id) ? `<div class="in-cart">En tu pedido: ${qtyFmt(cartQty(p.id))}</div>` : ''}
           <button class="btn accent small" data-add="${p.id}">Agregar</button>
-        </div>`).join('') + '</div>';
+        </div>`).join('') + '</div>' +
+        '<div class="flow-actions">' +
+        '<button class="btn back" id="menu-back">← Atrás</button></div>';
     }
     menu.innerHTML = html;
     const menuBack = $('#menu-back');
@@ -354,14 +389,14 @@ async function customerChat(slug) {
     });
   }
   function backToMenu() {
-    controls.innerHTML = '';
+    hideFlow();
     selectedCat = null;
     renderMenu(); renderCart();
     window.scrollTo(0, 0);
   }
   function askName() {
     say('¿A nombre de quién es el pedido?');
-    askText('Tu nombre', v => { order.customer_name = v; say(v, 'me'); askFulfillment(); },
+    askText('Tu nombre', v => { order.customer_name = v; askFulfillment(); },
       false, 'text', backToMenu, order.customer_name);
   }
   function askFulfillment() {
@@ -369,46 +404,46 @@ async function customerChat(slug) {
     chips([
       ['Retiro en la panadería', () => {
         order.fulfillment = 'retiro'; order.address = '';
-        say('Retiro en la panadería', 'me'); askPhone();
+        askPhone();
       }],
       ['Delivery', () => {
-        order.fulfillment = 'delivery'; say('Delivery', 'me'); askAddress();
+        order.fulfillment = 'delivery'; askAddress();
       }],
     ], askName);
   }
   function askPhone() {
     say('¿Tu número de teléfono? Puedes dejarlo vacío.');
     askText('Teléfono (opcional)', v => {
-      order.phone = v; if (v) say(v, 'me'); askTurno();
+      order.phone = v; askTurno();
     }, true, 'tel', askFulfillment, order.phone);
   }
   function askAddress() {
     say('¿A qué dirección lo llevamos?');
     askText('Dirección', v => {
-      order.address = v; say(v, 'me'); askCell();
+      order.address = v; askCell();
     }, false, 'text', askFulfillment, order.address);
   }
   function askCell() {
     say('¿Tu número celular?');
     askText('Número celular', v => {
-      order.phone = v; say(v, 'me'); askTurno();
+      order.phone = v; askTurno();
     }, false, 'tel', askAddress, order.phone);
   }
   function askTurno() {
     say('¿Para cuándo lo quieres: mañana, tarde o noche?');
     chips(['Mañana', 'Tarde', 'Noche'].map(t => [t, () => {
-      order.date = t.toLowerCase(); say(t, 'me'); askTime();
+      order.date = t.toLowerCase(); askTime();
     }]), () => order.fulfillment === 'delivery' ? askCell() : askPhone());
   }
   function askTime() {
     say('¿A qué hora?');
-    askText('Hora', v => { order.time = v; say(v, 'me'); askNotes(); },
+    askText('Hora', v => { order.time = v; askNotes(); },
       false, 'time', askTurno, order.time);
   }
   function askNotes() {
     say('¿Alguna nota para tu pedido? Puedes dejarlo vacío.');
     askText('Nota (opcional)', v => {
-      order.notes = v; if (v) say(v, 'me'); summary();
+      order.notes = v; summary();
     }, true, 'text', askTime, order.notes);
   }
   function validateOrder() {
@@ -447,13 +482,12 @@ async function customerChat(slug) {
     try {
       const r = await api('/api/public/' + slug + '/order', {
         method: 'POST',
-        body: { ...order, messages: transcript },
+        body: { ...order },
       });
       say('Pedido recibido. ¡Gracias, ' + order.customer_name + '!\n' +
         'Total: ' + money(r.total) +
-        '\nLa panadería te responde por este mismo chat.');
+        '\nSi necesitas escribirle, toca «Chat con la panadería».');
       beep(1);
-      watchOrder(r.token);
       askAnother();
     } catch (e) {
       say('No se pudo enviar el pedido: ' + e.message +
@@ -465,20 +499,20 @@ async function customerChat(slug) {
     say('¿Deseas hacer otro pedido?');
     chips([
       ['Sí, hacer otro pedido', () => {
-        say('Sí, hacer otro pedido', 'me');
+       
         say('¿Con los mismos datos? (' + order.customer_name +
           (order.phone ? ' · ' + order.phone : '') +
           (order.fulfillment === 'delivery' && order.address
             ? ' · ' + order.address : '') + ')');
         chips([
           ['Sí, con los mismos datos', () => {
-            say('Sí, con los mismos datos', 'me');
+           
             reuseData = true;
             order.items = []; order.notes = '';
             backToMenu();
           }],
           ['No, con datos nuevos', () => {
-            say('No, con datos nuevos', 'me');
+           
             reuseData = false;
             order.items = []; order.customer_name = ''; order.phone = '';
             order.fulfillment = 'retiro'; order.address = '';
@@ -488,7 +522,7 @@ async function customerChat(slug) {
         ], askAnother);
       }],
       ['No, gracias', () => {
-        say('No, gracias', 'me');
+       
         say('¡Gracias por tu pedido! Cuando quieras otro, vuelve al menú principal.');
         chips([['Volver al menú principal', () => {
           order.items = []; reuseData = Boolean(order.customer_name);
@@ -497,24 +531,73 @@ async function customerChat(slug) {
       }],
     ]);
   }
-  // Solo llegan las respuestas que la panadería escribe a mano.
-  function watchOrder(token) {
-    if (!token) return;
-    const seen = new Set();
-    setInterval(async () => {
-      try {
-        const r = await fetch('/api/order-status?token=' + encodeURIComponent(token))
-          .then(x => x.json());
-        for (const m of (r.messages || [])) {
-          if (seen.has(m.id)) continue;
-          seen.add(m.id);
-          say(m.text);
-          beep(2);
-          notify(bakery.name, m.text);
-        }
-      } catch {}
-    }, 8000);
+  // ===== Chat en página aparte =====
+  // Solo la conversación: nada del pedido entra aquí. Regresar va al
+  // menú y la conversación queda guardada (token en el teléfono y
+  // mensajes en el servidor) para seguirla al volver a abrirla.
+  const chatKey = 'chat-token:' + slug;
+  let chatToken = '';
+  try { chatToken = localStorage.getItem(chatKey) || ''; } catch {}
+  let chatTimer = null;
+  function renderChatMessages(messages) {
+    const box = $('#chat');
+    box.innerHTML = messages.length ? '' :
+      '<div class="muted" style="text-align:center">Escríbele a la panadería por aquí.</div>';
+    for (const m of messages) {
+      const d = document.createElement('div');
+      d.className = 'msg ' + (m.sender === 'cliente'
+        ? 'msg-cliente msg-mine' : 'msg-panaderia msg-theirs');
+      d.textContent = m.text;
+      box.appendChild(d);
+    }
+    scroll();
   }
+  async function loadChat() {
+    try {
+      const r = await api('/api/public/' + slug + '/chat?token=' +
+        encodeURIComponent(chatToken));
+      if (r.token) {
+        chatToken = r.token;
+        try { localStorage.setItem(chatKey, chatToken); } catch {}
+      }
+      renderChatMessages(r.messages || []);
+    } catch {}
+  }
+  function openChat() {
+    $('#screen-menu').hidden = true;
+    $('#screen-chat').hidden = false;
+    window.scrollTo(0, 0);
+    loadChat();
+    clearInterval(chatTimer);
+    chatTimer = setInterval(loadChat, 8000);
+  }
+  function closeChat() {
+    clearInterval(chatTimer);
+    $('#screen-chat').hidden = true;
+    $('#screen-menu').hidden = false;
+    window.scrollTo(0, 0);
+  }
+  $('#open-chat').onclick = openChat;
+  $('#chat-regresar').onclick = closeChat;
+  async function sendChat() {
+    const input = $('#chat-msg');
+    const text = input.value.trim();
+    if (!text) { $('#chat-err').textContent = 'Falta llenar: Escribe tu mensaje.'; return; }
+    $('#chat-err').textContent = '';
+    try {
+      const r = await api('/api/public/' + slug + '/chat', {
+        method: 'POST',
+        body: { token: chatToken, text,
+          customer_name: order.customer_name || 'Cliente' },
+      });
+      chatToken = r.token;
+      try { localStorage.setItem(chatKey, chatToken); } catch {}
+      input.value = '';
+      renderChatMessages(r.messages || []);
+    } catch (e) { $('#chat-err').textContent = e.message; }
+  }
+  $('#chat-enviar').onclick = sendChat;
+  $('#chat-msg').onkeydown = e => { if (e.key === 'Enter') sendChat(); };
   renderMenu();
 }
 
@@ -535,6 +618,7 @@ async function adminApp() {
   } catch { authScreen(); return; }
   RATE_BCV = bakery.rate ? bakery.rate.tasa_bcv : 0;
   document.title = bakery.name;
+  setSplashName(bakery.name);
   let tab = 'hoy';
   let pendingCount = 0;
   let lastOrderId = null, lastMsgId = null;
@@ -779,8 +863,9 @@ async function adminApp() {
 
   async function viewChat() {
     const { conversations } = await api('/api/conversations');
-    const html = `<h2>Chat</h2>` + (conversations.length
-      ? conversations.map(c => `
+    const withMsgs = conversations.filter(c => c.messages.length);
+    const html = `<h2>Chat</h2>` + (withMsgs.length
+      ? withMsgs.map(c => `
         <div class="card"><h3>${esc(c.customer_name)}</h3>
           <div class="chat">${c.messages.map(m =>
             `<div class="msg ${m.sender === 'cliente' ? 'msg-cliente msg-theirs' : 'msg-panaderia msg-mine'}">${esc(m.text)}</div>`).join('')}

@@ -151,8 +151,6 @@ nav.tabs button.on{color:#fbbf24;font-weight:700}
 .presentation{font-weight:700;color:var(--accent);font-size:14px;margin:2px 0}
 textarea{resize:vertical}
 
-.chip-back{background:transparent;color:#faf7f2;border-color:#a8a29e}
-.card .chip-back,.chat .chip-back{color:var(--ink)}
 .field-error{border:2px solid var(--bad)!important;background:#fef2f2!important}
 #flow-err{font-weight:700}
 .calc-box{background:#faf7f2;border:1.5px dashed var(--accent);border-radius:12px;
@@ -164,3 +162,13 @@ textarea{resize:vertical}
 .ficha-row input,.ficha-row select{margin:0;padding:8px}
 @media(max-width:560px){.ficha-head{display:none}
   .ficha-row{grid-template-columns:1fr 1fr}}
+
+/* Atrás abajo, al mismo nivel y tamaño que Enviar/Confirmar,
+   de otro color para no confundirse con el texto. */
+.flow-actions{display:flex;gap:10px;margin-top:12px}
+.flow-actions .btn{flex:1;padding:13px 10px;font-size:15px}
+.btn.back{background:#fff;color:var(--accent);border:2px solid var(--accent)}
+.flow-prompt{font-size:16px;font-weight:600;white-space:pre-wrap;
+  margin-bottom:10px;color:var(--ink)}
+.chat-card .chat{min-height:220px}
+#open-chat{margin-top:14px}

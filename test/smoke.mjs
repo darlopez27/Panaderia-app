@@ -140,8 +140,28 @@ try {
   check('pedido visible en Pedidos',
     orders.data.orders.length === 1 &&
     orders.data.orders[0].customer_name === 'María Pérez');
+  const convsTrasPedido = await req('/api/conversations', { cookie: cookieA });
+  check('el pedido no se mezcla con el chat (sin conversación del pedido)',
+    convsTrasPedido.data.conversations.length === 0);
+  // Chat en página aparte: conversación propia, guardada con token
+  const chat1 = await req('/api/public/panaderia-la-espiga/chat',
+    { method: 'POST', body: { customer_name: 'María Pérez',
+      text: 'Hola, ¿tienen pan de jamón?' } });
+  check('chat aparte: cliente escribe y recibe token',
+    chat1.status === 200 && Boolean(chat1.data.token) &&
+    chat1.data.messages.length === 1);
+  const chatToken = chat1.data.token;
+  const chatGet = await req(
+    '/api/public/panaderia-la-espiga/chat?token=' + chatToken);
+  check('chat aparte: al regresar y volver, la conversación sigue',
+    chatGet.data.messages.length === 1 &&
+    chatGet.data.messages[0].text === 'Hola, ¿tienen pan de jamón?');
   const convs = await req('/api/conversations', { cookie: cookieA });
-  check('conversación visible en Chat', convs.data.conversations.length === 1);
+  check('conversación visible en Chat del administrador',
+    convs.data.conversations.length === 1 &&
+    convs.data.conversations[0].messages.length === 1 &&
+    !convs.data.conversations[0].messages
+      .some(m => /panes franceses|Total:/.test(m.text)));
   const customers = await req('/api/customers', { cookie: cookieA });
   check('cliente guardado desde el pedido', customers.data.customers.length === 1);
 
@@ -160,10 +180,15 @@ try {
   // Respuesta manual sí llega
   await req('/api/conversations/' + convs.data.conversations[0].id + '/reply',
     { method: 'POST', cookie: cookieA, body: { text: 'Ya puedes pasar.' } });
-  const status2 = await req('/api/order-status?token=' + order.data.token);
-  check('respuesta manual llega al cliente',
-    status2.data.messages.length === 1 &&
-    status2.data.messages[0].text === 'Ya puedes pasar.');
+  const chat2 = await req(
+    '/api/public/panaderia-la-espiga/chat?token=' + chatToken);
+  check('respuesta manual llega al chat aparte del cliente',
+    chat2.data.messages.length === 2 &&
+    chat2.data.messages[1].text === 'Ya puedes pasar.');
+  const chatAjeno = await req(
+    '/api/public/panaderia-el-trigo/chat?token=' + chatToken);
+  check('aislamiento: token de chat de A no abre chat en otra panadería',
+    chatAjeno.status === 404 || chatAjeno.data.messages.length === 0);
 
   // Resumen Hoy
   const summary = await req('/api/summary', { cookie: cookieA });
@@ -276,9 +301,36 @@ try {
     css.includes('[hidden]{display:none!important}'));
   const manifest = await (await fetch(
     base + '/p/panaderia-la-espiga/manifest.webmanifest')).json();
-  check('manifiesto del cliente abre su chat y detecta instalación',
+  check('manifiesto del cliente abre su menú y detecta instalación',
     manifest.start_url === '/p/panaderia-la-espiga' &&
     manifest.related_applications?.[0]?.platform === 'webapp');
+  check('manifiesto sin panel marrón: fondo y tema pizarra oscura',
+    manifest.background_color === '#1c1917' &&
+    manifest.theme_color === '#1c1917');
+  const indexHtml = await (await fetch(base + '/')).text();
+  check('presentación animada pizarra con productos y nombre centrado',
+    indexHtml.includes('id="splash"') &&
+    indexHtml.includes('splash-float') &&
+    indexHtml.includes('id="splash-name"') &&
+    indexHtml.includes('background:#1c1917') &&
+    (indexHtml.match(/<svg/g) || []).length >= 5 &&
+    !indexHtml.includes('#b3541e'));
+  const iconSvg = await (await fetch(base + '/icon.svg')).text();
+  check('icono sin fondo marrón, pizarra oscura',
+    iconSvg.includes('#1c1917') && !iconSvg.includes('#b3541e'));
+  check('Atrás abajo al mismo nivel que Enviar (flow-actions)',
+    appJs.includes('class="flow-actions"') &&
+    appJs.includes('btn back') &&
+    cssText.includes('.flow-actions{display:flex') &&
+    cssText.includes('.flow-actions .btn{flex:1') &&
+    cssText.includes('.btn.back{background:#fff'));
+  check('chat del cliente en página aparte con Regresar al menú',
+    appJs.includes('id="screen-chat"') && appJs.includes('id="screen-menu"') &&
+    appJs.includes('Chat con la panadería') &&
+    appJs.includes('id="chat-regresar"') &&
+    appJs.includes('← Regresar') &&
+    appJs.includes("localStorage.setItem(chatKey, chatToken)") &&
+    !customerCode.includes('transcript'));
 
   check('pedido cliente: atrás, validación y otro pedido con mismos datos',
     appJs.includes('← Atrás') && appJs.includes('Falta llenar:') &&
