@@ -146,7 +146,11 @@ async function initDb() {
     "ALTER TABLE products ADD COLUMN presentation TEXT DEFAULT ''",
     'ALTER TABLE products ADD COLUMN uso_qty REAL DEFAULT 0',
     'ALTER TABLE products ADD COLUMN perdida_qty REAL DEFAULT 0',
-    'ALTER TABLE bakeries ADD COLUMN opex_venta_neta REAL DEFAULT 1000',
+    'ALTER TABLE bakeries ADD COLUMN opex_venta_neta REAL DEFAULT 0',
+    'ALTER TABLE bakeries ADD COLUMN opex_promedio_semanal REAL DEFAULT 0',
+    'ALTER TABLE bakeries ADD COLUMN opex_promedio_diario REAL DEFAULT 0',
+    'ALTER TABLE bakeries ADD COLUMN opex_venta_corregida INTEGER DEFAULT 0',
+    "ALTER TABLE fichas ADD COLUMN terminado TEXT DEFAULT 'NO'",
   ]) { try { await db.run(alter); } catch {} }
 }
 
@@ -673,27 +677,27 @@ app.delete('/api/insumos/compras/:id', auth, wrap(async (req, res) => {
 // productos · Gastos operativos.
 const MAPA_CATEGORIAS = ['LÁCTEOS Y HUEVOS', 'CARNES ROJAS Y BLANCAS',
   'PESCADOS Y MARISCOS', 'FRUTAS Y VEGETALES', 'GRANOS Y CEREALES',
-  'ACEITES, GRASAS Y VINAGRES', 'ESPECIAS', 'SALSAS', 'AZÚCARES',
-  'PROCESADOS', 'PRE-ELABORADO', 'BEBIDAS NO ALCOHÓLICAS',
+  'ACEITES, GRASAS Y VINAGRES', 'ESPECIAS Y CONDIMENTOS',
+  'SALSAS Y ADEREZOS ENVASADOS', 'AZÚCARES Y EDULCORANTES',
+  'PROCESADOS', 'PRE-ELABORADO', 'BEBIDAS (NO ALCOHÓLICAS)',
   'BEBIDAS ALCOHÓLICAS', 'ENVASES Y DESECHABLES', 'LIMPIEZA Y SANITIZACIÓN'];
 const OPEX_GRUPOS = [
-  ['NÓMINA / SALARIOS', ['Dueños', 'Colaboradores', 'Bonos', 'Alimentación']],
-  ['ARRENDAMIENTO', ['Renta', 'Reparaciones', 'Condominio', 'Seguridad']],
-  ['SERVICIOS', ['Gas', 'Agua', 'Electricidad', 'Internet', 'Transporte',
-    'Sistema POS', 'Punto de venta']],
-  ['PRESTADORES DE SERVICIO', ['Guantes', 'Paños', 'Limpieza']],
-  ['IMPUESTOS / CARGOS', ['Permisos y solvencias', 'Otros impuestos']],
-  ['FINANCIEROS', ['Préstamo', 'Tarjeta de crédito', 'Crédito bancario']],
-  ['UTENSILIOS / DESECHABLES', ['Bandejas', 'Servilletas', 'Bolsa empaque',
-    'Aceite freír']],
+  ['NOMINA/SALARIOS', ['DUEÑOS', 'COLABORADORES', 'BONOS', 'ALIMENTACION']],
+  ['ARRENDAMIENTO', ['RENTA', 'REPARACIONES', 'CONDOMINIO', 'SEGURIDAD']],
+  ['SERVICIOS', ['GAS', 'AGUA', 'ELECTRICIDAD', 'INTERNET', 'TRANSPORTE',
+    'SISTEMA POS', 'PUNTO DE VENTA']],
+  ['PRESTADORES DE SERVICIO', ['GUANTES', 'PAÑOS', 'LIMPIEZA']],
+  ['IMPUESTOS / CARGOS', ['PERMISOS Y SOLVENCIAS', '', '']],
+  ['FINANCIEROS', ['PRESTAMO', 'TARJETA DE CREDITO', 'CREDITO BANCARIO']],
+  ['UTENSILIOS/ DESECHABLES', ['BANDEJAS', 'SERVILLETAS', 'BOLSA EMPAQUE',
+    'ACEITE FREIR']],
 ];
 // Mapa de compra: precio unitario = precio de compra / cantidad;
 // limpio = unidad de uso − pérdida; % pérdida = pérdida / unidad de
 // uso; precio final = precio unitario × (1 + % pérdida);
 // factor de rendimiento = 1 − % pérdida.
 function mapaCalc(p) {
-  const precioUnitario = (+p.pack_qty > 0 && +p.pack_price > 0)
-    ? p.pack_price / p.pack_qty : (+p.cost || 0);
+  const precioUnitario = +p.pack_qty > 0 ? p.pack_price / p.pack_qty : 0;
   const uso = +p.uso_qty || 0, perdida = +p.perdida_qty || 0;
   const pctPerdida = uso > 0 ? perdida / uso : 0;
   return { ...p, precio_unitario: precioUnitario, limpio: uso - perdida,
@@ -766,12 +770,12 @@ async function fichaData(bakeryId) {
   const preelaborados = fichas.filter(f => f.kind === 'preelaborado')
     .map(f => calc[f.id]);
   const finales = fichas.filter(f => f.kind === 'final').map(f => calc[f.id]);
-  const conPrecio = finales.filter(f => f.precio_menu > 0);
-  const avg = a => a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0;
+  const avg = a => { const v = a.filter(x => x !== 0);
+    return v.length ? v.reduce((s, x) => s + x, 0) / v.length : 0; };
   return { mapa, mapa_categorias: MAPA_CATEGORIAS, preelaborados, finales,
     indice: { productos: finales, preelaborados,
-      mc_promedio: avg(conPrecio.map(f => f.margen_contribucion)),
-      overall_cmv: avg(conPrecio.map(f => f.cmv_actual)) },
+      mc_promedio: avg(finales.map(f => f.margen_contribucion)),
+      overall_cmv: avg(finales.map(f => f.cmv_actual)) },
     opex };
 }
 async function opexData(bakeryId) {
@@ -785,17 +789,37 @@ async function opexData(bakeryId) {
     rows = await db.run('SELECT * FROM opex WHERE bakery_id=? ORDER BY id',
       [bakeryId]);
   }
-  const bk = (await db.run('SELECT opex_venta_neta FROM bakeries WHERE id=?',
+  let bk = (await db.run(
+    'SELECT opex_venta_neta, opex_promedio_semanal, opex_promedio_diario, opex_venta_corregida FROM bakeries WHERE id=?',
     [bakeryId]))[0] || {};
-  const ventaNeta = +bk.opex_venta_neta > 0 ? +bk.opex_venta_neta : 1000;
-  const grupos = OPEX_GRUPOS.map(([grupo]) => {
-    const items = rows.filter(r => r.grupo === grupo)
-      .map(r => ({ ...r, pct: ventaNeta > 0 ? (+r.monto || 0) / ventaNeta : 0 }));
-    const total = items.reduce((s, i) => s + (+i.monto || 0), 0);
+  // La venta neta arrancaba con un valor de plantilla; una sola vez
+  // se deja vacía para que la escriba el dueño.
+  if (!bk.opex_venta_corregida) {
+    if (+bk.opex_venta_neta === 1000) {
+      await db.run('UPDATE bakeries SET opex_venta_neta=0 WHERE id=?', [bakeryId]);
+      bk = { ...bk, opex_venta_neta: 0 };
+    }
+    await db.run('UPDATE bakeries SET opex_venta_corregida=1 WHERE id=?',
+      [bakeryId]);
+  }
+  const ventaNeta = +bk.opex_venta_neta || 0;
+  const norm = t => String(t || '').toUpperCase().replace('Ó', 'O')
+    .replace('Á', 'A').replace('É', 'E').replace('Í', 'I').replace('Ú', 'U');
+  const grupos = OPEX_GRUPOS.map(([grupo, conceptos]) => {
+    const delGrupo = rows.filter(r => norm(r.grupo) === norm(grupo));
+    const items = conceptos.map((concepto, idx) => {
+      const row = delGrupo.find(r => norm(r.concepto) === norm(concepto)) ||
+        delGrupo[idx] || { id: 0, monto: 0 };
+      return { id: row.id, grupo, concepto, monto: +row.monto || 0,
+        pct: ventaNeta > 0 ? (+row.monto || 0) / ventaNeta : 0 };
+    });
+    const total = items.reduce((sum, i) => sum + i.monto, 0);
     return { grupo, items, total, pct: ventaNeta > 0 ? total / ventaNeta : 0 };
   });
-  const total = grupos.reduce((s, g) => s + g.total, 0);
+  const total = grupos.reduce((sum, g) => sum + g.total, 0);
   return { grupos, total, venta_neta: ventaNeta,
+    promedio_semanal: +bk.opex_promedio_semanal || 0,
+    promedio_diario: +bk.opex_promedio_diario || 0,
     pct_total: ventaNeta > 0 ? total / ventaNeta : 0 };
 }
 app.get('/api/ficha', auth, wrap(async (req, res) => {
@@ -812,7 +836,8 @@ async function saveFicha(req, res, id) {
       : Math.max(0, +b.perdida_pct || 0),
     Math.max(0, +b.cantidad_producida || 0),
     String(b.unidad_producida || 'unidad').trim() || 'unidad',
-    Math.max(0, +b.meta_cmv_pct || 0), Math.max(0, +b.precio_menu || 0)];
+    Math.max(0, +b.meta_cmv_pct || 0), Math.max(0, +b.precio_menu || 0),
+    b.terminado === 'SI' ? 'SI' : 'NO'];
   let fichaId = id;
   if (id) {
     const owned = await db.run('SELECT id FROM fichas WHERE id=? AND bakery_id=?',
@@ -820,13 +845,13 @@ async function saveFicha(req, res, id) {
     if (!owned.length) return res.status(404).json({ error: 'No encontrada' });
     await db.run(`UPDATE fichas SET kind=?,name=?,category=?,description=?,
       perdida_pct=?,cantidad_producida=?,unidad_producida=?,meta_cmv_pct=?,
-      precio_menu=? WHERE id=? AND bakery_id=?`,
+      precio_menu=?,terminado=? WHERE id=? AND bakery_id=?`,
       [...fields, id, req.bakeryId]);
     await db.run('DELETE FROM ficha_items WHERE ficha_id=?', [id]);
   } else {
     const rows = await db.run(`INSERT INTO fichas (bakery_id,kind,name,category,
       description,perdida_pct,cantidad_producida,unidad_producida,meta_cmv_pct,
-      precio_menu,created) VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+      precio_menu,terminado,created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
       [req.bakeryId, ...fields, now()]);
     fichaId = rows[0].id;
   }
@@ -875,6 +900,12 @@ app.put('/api/opex', auth, wrap(async (req, res) => {
   if (b.venta_neta !== undefined)
     await db.run('UPDATE bakeries SET opex_venta_neta=? WHERE id=?',
       [Math.max(0, +b.venta_neta || 0), req.bakeryId]);
+  if (b.promedio_semanal !== undefined)
+    await db.run('UPDATE bakeries SET opex_promedio_semanal=? WHERE id=?',
+      [Math.max(0, +b.promedio_semanal || 0), req.bakeryId]);
+  if (b.promedio_diario !== undefined)
+    await db.run('UPDATE bakeries SET opex_promedio_diario=? WHERE id=?',
+      [Math.max(0, +b.promedio_diario || 0), req.bakeryId]);
   res.json({ opex: await opexData(req.bakeryId) });
 }));
 

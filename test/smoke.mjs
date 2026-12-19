@@ -203,9 +203,12 @@ try {
     Math.abs(pre.data.ficha.costo_unidad - 0.721) < 1e-9);
   // Gastos operativos: salarios 100 + gas 50, venta neta 1000 -> 15%
   ficha = await req('/api/ficha', { cookie: cookieA });
+  check('gastos operativos arrancan sin venta neta inventada',
+    ficha.data.opex.venta_neta === 0 &&
+    ficha.data.opex.grupos[0].grupo === 'NOMINA/SALARIOS');
   const opexItems = ficha.data.opex.grupos.flatMap(g => g.items);
-  const salarios = opexItems.find(i => i.concepto === 'Colaboradores');
-  const gas = opexItems.find(i => i.concepto === 'Gas');
+  const salarios = opexItems.find(i => i.concepto === 'COLABORADORES');
+  const gas = opexItems.find(i => i.concepto === 'GAS');
   await req('/api/opex', { method: 'PUT', cookie: cookieA,
     body: { venta_neta: 1000, items: [{ id: salarios.id, monto: 100 },
       { id: gas.id, monto: 50 }] } });
@@ -276,6 +279,34 @@ try {
   check('manifiesto del cliente abre su chat y detecta instalación',
     manifest.start_url === '/p/panaderia-la-espiga' &&
     manifest.related_applications?.[0]?.platform === 'webapp');
+
+  check('pedido cliente: atrás, validación y otro pedido con mismos datos',
+    appJs.includes('← Atrás') && appJs.includes('Falta llenar:') &&
+    appJs.includes('field-error') &&
+    appJs.includes('¿Deseas hacer otro pedido?') &&
+    appJs.includes('¿Con los mismos datos?') &&
+    appJs.includes('Sí, con los mismos datos') &&
+    appJs.includes('Cambiar productos'));
+  const adminCode = appJs.slice(appJs.indexOf('ADMINISTRADOR'));
+  check('admin Pedidos: solo Pendiente, sin otros estados',
+    adminCode.includes("const STATUS_LABEL = { pendiente: 'Pendiente' }") &&
+    !/Horneando|data-status/.test(adminCode));
+  check('chat: burbuja cliente y panadería de colores distintos',
+    appJs.includes('msg-cliente') && appJs.includes('msg-panaderia') &&
+    cssText.includes('.msg-cliente{background:#dcf8c6') &&
+    cssText.includes('.msg-panaderia{background:#ffffff'));
+  check('mapa: sin valores inventados, unidades de la ficha y cálculo en vivo',
+    !appJs.includes('placeholder="25"') && !appJs.includes('placeholder="10"') &&
+    ['Unidad', 'Kilogramos', 'Libras', 'Litros', 'Onzas']
+      .every(u => appJs.includes(u)) &&
+    appJs.includes('calcMapa') && appJs.includes("addEventListener('input', calcMapa)") &&
+    appJs.includes('Precio Final = Precio Unitario'));
+  check('ficha y gastos: cálculo automático al escribir',
+    appJs.includes('calcFicha') && appJs.includes('calcGastos') &&
+    appJs.includes('Punto de equilibrio') &&
+    appJs.includes('Costo de producción = Precio unitario'));
+  check('fondo pizarra con iconos variados',
+    cssText.includes("width='380'") || cssText.includes('width%3D%27380%27'));
 
   // Recuperación de cuenta
   await req('/api/settings', { method: 'PUT', cookie: cookieA,

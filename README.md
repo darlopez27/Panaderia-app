@@ -10,8 +10,8 @@ panaderías: cada una crea su cuenta y sus datos quedan separados.
 
 - **Hoy:** pedidos y ventas del día, próximas entregas, insumos por
   agotarse y el enlace para clientes.
-- **Pedidos:** pedidos recibidos y manuales, estado interno, pago,
-  editar y eliminar.
+- **Pedidos:** pedidos recibidos y manuales, solo **Pendiente** como
+  control de entrega, pago, editar y eliminar.
 - **Chat:** conversaciones con los clientes; responde como la panadería.
 - **Productos:** lo vendible por categoría — Panadería, Pastelería,
   Charcutería, Bebidas y Víveres — con presentación libre escrita por
@@ -26,8 +26,19 @@ panaderías: cada una crea su cuenta y sus datos quedan separados.
   en el menú del cliente.
 
 Los pedidos se piden para **mañana, tarde o noche** con su hora; el
-delivery pide dirección y número celular. El fondo es oscuro estilo
-pizarra con iconos de panadería y tarjetas claras que resaltan.
+delivery pide dirección y número celular. El cliente puede tocar
+**Atrás** en cada paso para corregir, la app avisa si falta llenar
+algo y, al confirmar, pregunta si desea hacer otro pedido y si es
+con los mismos datos. En el chat, los mensajes del cliente y de la
+panadería tienen colores distintos. El fondo es oscuro estilo
+pizarra con iconos variados de panadería y tarjetas claras.
+
+En Inventario de Insumos los campos arrancan vacíos, como la
+plantilla, y los cálculos se mueven al escribir: precio unitario,
+limpio, % pérdida, precio final y factor en el mapa de compra;
+costo de producción, subtotal, pérdida/margen de error, costo por
+unidad, precio sugerido y CMV en las fichas; subtotales, %,
+total y punto de equilibrio en gastos operativos.
 
 El engranaje de arriba abre los ajustes: nombre, WhatsApp, tasa BCV
 manual (0 = automática), enlace de clientes y cerrar sesión. En la
