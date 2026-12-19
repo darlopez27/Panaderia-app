@@ -471,6 +471,86 @@ try {
     appJs.includes('Ganancia por bulto') && appJs.includes('Margen promedio final') &&
     appJs.includes('Pre-elaborados (sub-recetas)'));
 
+  // ===== Menú por categorías, sin «Tu agente personal», finanzas =====
+  for (const [name, kind, category, price] of [
+    ['Torta de chocolate', 'producto', 'Pastelería', 12],
+    ['Queso blanco', 'vivere', 'Charcutería', 4],
+    ['Malta 355ml', 'vivere', 'Bebidas no alcohólicas', 1],
+    ['Arroz 1kg', 'vivere', 'Víveres', 1.5],
+    ['Combo familiar', 'producto', 'Combos de la casa', 9],
+  ]) await req('/api/products', { method: 'POST', cookie: cookieA,
+    body: { name, kind, category, cost: 1, price, stock: 5, min_stock: 1 } });
+  const pubMenu = await req('/api/public/panaderia-la-espiga');
+  const menuNames = pubMenu.data.categories.map(c => c.name);
+  check('menú público por categorías: Panadería, Pastelería, Charcutería, Víveres, Bebidas y propia',
+    ['Panadería','Pastelería','Charcutería','Víveres','Bebidas no alcohólicas',
+     'Combos de la casa'].every(c => menuNames.includes(c)) &&
+    pubMenu.data.products.find(p => p.name === 'Torta de chocolate')
+      .menu_category === 'Pastelería' &&
+    pubMenu.data.products.every(p => p.menu_category && p.price > 0));
+  check('sin «Tu agente personal»: página, código y manifiesto solo nombre de la panadería',
+    !pageHtml.includes('Tu agente personal') &&
+    !appJs.includes('Tu agente personal') &&
+    manifest.name === 'Panadería La Espiga');
+  check('botón instalar desaparece tras instalar (standalone/appinstalled/related apps)',
+    customerCode.includes('appinstalled') &&
+    customerCode.includes('display-mode: standalone') &&
+    customerCode.includes('getInstalledRelatedApps') &&
+    customerCode.includes('app-installed'));
+  check('frontend: menú ilustrado por categorías, productos con precio y carrito',
+    customerCode.includes('categoryArt') && customerCode.includes('menu-grid') &&
+    customerCode.includes('product-grid') && customerCode.includes('price-pill') &&
+    customerCode.includes('cart-confirm') && appJs.includes('Bebidas no alcohólicas'));
+  check('frontend admin: inventario agrupado por menú con buscador',
+    appJs.includes('Buscar en el inventario') && appJs.includes('data-inv-cat') &&
+    appJs.includes('admin-menu'));
+
+  // Costos fijos: $600/mes entre 3000 unidades = $0.20 por unidad
+  const ohSettings = await req('/api/settings', { method: 'PUT', cookie: cookieA,
+    body: { oh_agua: 40, oh_gas: 60, oh_luz: 80, oh_salarios: 300,
+            oh_punto_venta: 20, oh_internet: 30, oh_alquiler: 50, oh_otros: 20,
+            oh_unidades_mes: 3000, target_margin_pct: 50 } });
+  check('costos fijos guardados: total $600/mes, $0.20 por unidad',
+    Math.abs(ohSettings.data.bakery.overhead.monthly_total - 600) < 0.001 &&
+    Math.abs(ohSettings.data.bakery.overhead.per_unit - 0.2) < 0.001);
+  await req('/api/products', { method: 'POST', cookie: cookieA,
+    body: { name: 'Pan con gastos fijos', kind: 'producto', category: 'Panadería',
+            cost: 0.8, price: 2, stock: 10, min_stock: 1 } });
+  const costsOh = await req('/api/costs', { cookie: cookieA });
+  const poh = costsOh.data.elaborados.find(p => p.name === 'Pan con gastos fijos');
+  check('elaborado: costo directo $0.80 + fijos $0.20 = costo total $1.00, ganancia $1.00',
+    Math.abs(poh.direct_cost - 0.8) < 0.001 &&
+    Math.abs(poh.overhead_cost_unit - 0.2) < 0.001 &&
+    Math.abs(poh.real_cost - 1) < 0.001 && Math.abs(poh.profit - 1) < 0.001 &&
+    Math.abs(poh.suggested_meta - 2) < 0.001 && Math.abs(poh.cmv_pct - 50) < 0.01 &&
+    costsOh.data.overhead.monthly_total === 600);
+  const costsOhB = await req('/api/costs', { cookie: regB.cookie });
+  check('aislamiento: B sin costos fijos ni menú de A',
+    costsOhB.data.overhead.monthly_total === 0 &&
+    costsOhB.data.elaborados.length === 0);
+
+  // Reventa con % de ganancia: atún costo $0.80 + 50% => venta $1.20
+  const lataGain = await req('/api/products', { method: 'POST', cookie: cookieA,
+    body: { name: 'Atún en lata', kind: 'vivere', category: 'Víveres',
+            cost: 0.8, price: 0, gain_pct: 50, stock: 10, min_stock: 2 } });
+  const costsGain = await req('/api/costs', { cookie: cookieA });
+  const ratun = costsGain.data.viveres.find(p => p.name === 'Atún en lata');
+  check('reventa % ganancia: costo $0.80 + 50% = precio $1.20, ganancia $0.40',
+    Math.abs(ratun.price - 1.2) < 0.001 && Math.abs(ratun.profit - 0.4) < 0.001 &&
+    Math.abs(ratun.margin_pct - 33.333) < 0.01 && ratun.gain_pct === 50);
+  const pubGain = await req('/api/public/panaderia-la-espiga');
+  check('menú público cobra el precio con % de ganancia',
+    Math.abs(pubGain.data.products.find(p => p.name === 'Atún en lata').price - 1.2) < 0.001);
+  const orderGain = await req('/api/public/panaderia-la-espiga/order',
+    { method: 'POST', body: { customer_name: 'Luis',
+      items: [{ product_id: lataGain.data.id, qty: 2 }], messages: [] } });
+  check('pedido de reventa con % ganancia: 2 × $1.20 = $2.40',
+    Math.abs(orderGain.data.total - 2.4) < 0.001);
+  check('frontend finanzas: costos fijos, % ganancia, precio al público y CMV',
+    appJs.includes('Costos fijos del mes') && appJs.includes('Salarios de empleados') &&
+    appJs.includes('Punto de venta') && appJs.includes('% de ganancia sobre el costo') &&
+    appJs.includes('Precio de venta al público') && appJs.includes('CMV'));
+
   // Tasa automática: servidor aparte con fuente simulada tipo dolarapi
   const http = await import('http');
   const stub = http.createServer((rq, rs) => {

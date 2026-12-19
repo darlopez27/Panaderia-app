@@ -19,11 +19,26 @@ function rateBar(rates) {
 const semaforoBadge = p => !p.semaforo ? '' :
   `<span class="badge sem-${p.semaforo}">${p.semaforo === 'verde' ? '🟢' :
     p.semaforo === 'amarillo' ? '🟡' : '🔴'} Margen ${Math.round(p.margin_pct)}%</span>`;
-const CATEGORY_SUGGESTIONS = ['Lácteos y huevos','Carnes rojas y blancas','Pescados y mariscos',
+const MENU_CATEGORIES = ['Panadería','Pastelería','Charcutería','Víveres',
+  'Bebidas no alcohólicas'];
+const CATEGORY_SUGGESTIONS = [...MENU_CATEGORIES,'Dulces y galletas',
+  'Lácteos y huevos','Carnes rojas y blancas','Pescados y mariscos',
   'Frutas y vegetales','Granos y cereales','Aceites, grasas y vinagres','Especias y condimentos',
   'Salsas y aderezos envasados','Azúcares y edulcorantes','Procesados','Pre-elaborado',
   'Bebidas (no alcohólicas)','Bebidas alcohólicas','Envases y desechables',
-  'Limpieza y sanitización','Panadería','Dulces y galletas','Víveres','Otros'];
+  'Limpieza y sanitización','Otros'];
+// Ilustraciones dibujadas (SVG propio, sin imágenes externas ni emojis)
+function categoryArt(cat) {
+  const art = {
+    'Panadería': '<ellipse cx="50" cy="62" rx="34" ry="20" fill="#e8a04c"/><path d="M28 54q6-8 14-2M45 50q6-8 14-2M62 54q6-8 12-2" stroke="#fff3df" stroke-width="5" fill="none" stroke-linecap="round"/><path d="M22 70q28 12 56 0" stroke="#b3541e" stroke-width="4" fill="none" stroke-linecap="round"/>',
+    'Pastelería': '<rect x="24" y="52" width="52" height="28" rx="5" fill="#f6c6d8"/><path d="M24 58q9 10 17 0t17 0 18 0v-6H24z" fill="#fff"/><rect x="32" y="36" width="36" height="18" rx="4" fill="#f9dce8"/><circle cx="50" cy="30" r="7" fill="#d64570"/><path d="M50 23q4-8 12-8" stroke="#2e7d32" stroke-width="4" fill="none" stroke-linecap="round"/>',
+    'Charcutería': '<circle cx="38" cy="58" r="22" fill="#f3c969"/><circle cx="31" cy="50" r="5" fill="#fff3df"/><circle cx="45" cy="64" r="6" fill="#fff3df"/><circle cx="42" cy="48" r="3" fill="#fff3df"/><rect x="58" y="38" width="26" height="40" rx="12" fill="#c65b4e"/><circle cx="70" cy="50" r="4" fill="#f6d7c8"/><circle cx="76" cy="64" r="3" fill="#f6d7c8"/>',
+    'Víveres': '<path d="M24 42h52l-6 38H30z" fill="#d98e4a"/><path d="M36 42q14-24 28 0" stroke="#8a4b16" stroke-width="6" fill="none" stroke-linecap="round"/><path d="M32 56h36M35 68h30" stroke="#fff3df" stroke-width="5" stroke-linecap="round"/><rect x="42" y="24" width="16" height="20" rx="3" fill="#7fb069"/>',
+    'Bebidas no alcohólicas': '<path d="M42 22h16v10l6 10v38a6 6 0 0 1-6 6H42a6 6 0 0 1-6-6V42l6-10z" fill="#4aa3c7"/><rect x="42" y="14" width="16" height="9" rx="2" fill="#b3541e"/><rect x="38" y="54" width="24" height="18" rx="3" fill="#fff3df"/><circle cx="50" cy="63" r="5" fill="#e8a04c"/>',
+  };
+  const body = art[cat] || '<path d="M28 36h44l-5 46H33z" fill="#e8a04c"/><path d="M38 36q12-18 24 0" stroke="#b3541e" stroke-width="6" fill="none" stroke-linecap="round"/><circle cx="50" cy="58" r="11" fill="#fff3df"/>';
+  return `<svg class="cat-art" viewBox="0 0 100 100" role="img" aria-label="${esc(cat)}">${body}</svg>`;
+}
 async function api(path, opts = {}) {
   const r = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
@@ -82,48 +97,78 @@ function notify(title, body) {
   } catch {}
 }
 
-// ============ CLIENTE: chat Tu agente personal ============
+// ============ CLIENTE: menú y chat de pedidos ============
 // Instalación como icono: el navegador no permite instalar en silencio;
 // se guarda el evento y se ofrece con un botón discreto en el encabezado.
 let deferredInstall = null;
 const isStandalone = () =>
   matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const installDone = () => isStandalone() ||
+  localStorage.getItem('app-installed') === '1';
+function hideInstallBtn() {
+  const b = $('#install-btn');
+  if (b) b.hidden = true;
+}
 function showInstallBtn() {
   const b = $('#install-btn');
-  if (b && deferredInstall && !isStandalone()) b.hidden = false;
+  if (b && deferredInstall && !installDone()) b.hidden = false;
+  else hideInstallBtn();
 }
 window.addEventListener('beforeinstallprompt', e => {
   e.preventDefault();
+  if (installDone()) return;
   deferredInstall = e;
   showInstallBtn();
 });
+// Ya instalada: el botón de instalación desaparece para siempre.
 window.addEventListener('appinstalled', () => {
   deferredInstall = null;
-  const b = $('#install-btn');
-  if (b) b.hidden = true;
+  localStorage.setItem('app-installed', '1');
+  hideInstallBtn();
 });
+try {
+  matchMedia('(display-mode: standalone)').addEventListener('change', e => {
+    if (e.matches) { localStorage.setItem('app-installed', '1'); hideInstallBtn(); }
+  });
+  if (navigator.getInstalledRelatedApps)
+    navigator.getInstalledRelatedApps().then(apps => {
+      if (apps && apps.length) {
+        localStorage.setItem('app-installed', '1'); hideInstallBtn();
+      }
+    }).catch(() => {});
+} catch {}
 const slugMatch = location.pathname.match(/^\/p\/([a-z0-9-]+)/);
 if (slugMatch) customerChat(slugMatch[1]); else adminApp();
 
 async function customerChat(slug) {
-  let bakery, products, rates;
+  let bakery, products, categories, rates;
   try {
-    ({ bakery, products, rates } = await api('/api/public/' + slug));
+    ({ bakery, products, categories, rates } = await api('/api/public/' + slug));
+    categories = categories && categories.length ? categories
+      : [...new Set(products.map(p => p.menu_category || 'Panadería'))]
+          .map(name => ({ name, count: products.filter(p =>
+            (p.menu_category || 'Panadería') === name).length }));
     RATE_BCV = rates ? rates.tasa_bcv : 0;
   } catch {
     app.innerHTML = '<div class="wrap"><div class="card">Panadería no encontrada. Revisa el enlace.</div></div>';
     return;
   }
-  document.title = bakery.name + ' — Tu agente personal';
+  document.title = bakery.name;
   const order = { items: [], customer_name: '', phone: '', fulfillment: 'retiro',
     address: '', date: '', time: '', notes: '' };
   const transcript = [];
   app.innerHTML = `
-    <header class="top"><div class="in"><div><h1>🍞 ${esc(bakery.name)}</h1>
-    <small>Tu agente personal</small></div>
+    <header class="top hero"><div class="in"><div><h1>🍞 ${esc(bakery.name)}</h1>
+    <small>Panadería · Pastelería · Charcutería · Víveres</small></div>
     <button class="btn install small" id="install-btn" hidden>📲 Instalar</button>
     </div></header>${rateBar(rates)}
-    <div class="wrap">
+    <div class="wrap customer-wrap">
+      <section class="menu-hero">
+        <h2>¿Qué quieres pedir hoy?</h2>
+        <p>Elige una categoría, agrega tus productos y confirma por el chat.</p>
+      </section>
+      <div id="menu"></div>
+      <div id="cart"></div>
       <div class="chat" id="chat"></div>
       <div id="controls"></div>
     </div>`;
@@ -131,9 +176,11 @@ async function customerChat(slug) {
   installBtn.onclick = async () => {
     if (!deferredInstall) return;
     deferredInstall.prompt();
-    await deferredInstall.userChoice.catch(() => {});
+    const choice = await deferredInstall.userChoice.catch(() => null);
+    if (choice && choice.outcome === 'accepted')
+      localStorage.setItem('app-installed', '1');
     deferredInstall = null;
-    installBtn.hidden = true;
+    hideInstallBtn();
   };
   showInstallBtn();
   const chat = $('#chat'), controls = $('#controls');
@@ -170,38 +217,87 @@ async function customerChat(slug) {
     scroll();
   }
 
-  let cat = null; // 'producto' = elaborados, 'vivere' = víveres
-  const catLabel = k => k === 'vivere' ? '🛒 Víveres' : '🥐 Elaborados de la panadería';
-  function askProduct() {
-    if (!products.length) {
-      say('Todavía no hay productos cargados.');
-      return;
-    }
-    const kinds = [...new Set(products.map(p => p.kind || 'producto'))];
-    if (!cat && kinds.length > 1) {
-      say(order.items.length ? '¿Quieres agregar algo más? Elige:' :
-        `¡Hola! Soy Tu agente personal de ${bakery.name}. ¿Qué quieres pedir?`);
-      chips(kinds.map(k => [catLabel(k), () => { cat = k; askProduct(); }])
-        .concat(order.items.length ? [['✅ Eso es todo', askName]] : []));
-      return;
-    }
-    const list = products.filter(p => (p.kind || 'producto') === (cat || kinds[0]));
-    say(order.items.length ? '¿Quieres agregar algo más?' :
-      `¡Hola! Soy Tu agente personal de ${bakery.name}. ¿Qué quieres pedir?`);
-    chips(list.map(p => [`${p.kind === 'vivere' ? '🛒' : '🥐'} ${p.name} — ${money(p.price)}`,
-        () => askQty(p)])
-      .concat(kinds.length > 1 ? [['↩️ Ver la otra categoría', () => { cat = null; askProduct(); }]] : [])
-      .concat(order.items.length ? [['✅ Eso es todo', askName]] : []));
+  let cat = null; // categoría del menú abierta
+  const menuBox = $('#menu'), cartBox = $('#cart');
+  const cartQty = id => order.items.filter(i => i.product_id === id)
+    .reduce((a, i) => a + i.qty, 0);
+  function renderCart() {
+    if (!order.items.length) { cartBox.innerHTML = ''; return; }
+    const total = order.items.reduce((a, i) => a + i.qty * i.price, 0);
+    cartBox.innerHTML = `<section class="card cart-card">
+      <h3>Tu pedido</h3>
+      ${order.items.map((i, k) => `<div class="row"><span>
+        <b>${i.qty} × ${esc(i.name)}</b><br><small class="muted">${money(i.price)} c/u</small></span>
+        <span class="qty-ctl">
+          <button class="btn ghost small" data-cart-dec="${k}">−</button>
+          <button class="btn ghost small" data-cart-inc="${k}">+</button>
+          <b>${money(i.qty * i.price)}</b></span></div>`).join('')}
+      <div class="row total-row"><span>Total</span><b>${money(total)}</b></div>
+      <button class="btn block" id="cart-confirm">Confirmar pedido</button>
+      <button class="btn ghost block" id="cart-more">Seguir comprando</button>
+    </section>`;
+    cartBox.querySelectorAll('[data-cart-inc]').forEach(b => b.onclick = () => {
+      order.items[+b.dataset.cartInc].qty++; renderCart(); renderMenu(false);
+    });
+    cartBox.querySelectorAll('[data-cart-dec]').forEach(b => b.onclick = () => {
+      const i = order.items[+b.dataset.cartDec];
+      i.qty--; if (i.qty <= 0) order.items.splice(+b.dataset.cartDec, 1);
+      renderCart(); renderMenu(false);
+    });
+    $('#cart-confirm').onclick = () => {
+      say('Quiero confirmar mi pedido.', 'me');
+      menuBox.innerHTML = ''; cartBox.innerHTML = '';
+      askName();
+    };
+    $('#cart-more').onclick = () => { cat = null; renderMenu(); };
   }
-  function askQty(p) {
-    say(`¿Cuántos ${p.name} quieres?`);
-    chips([1, 2, 3, 4, 6, 12].map(n => [String(n), () => {
-      order.items.push({ product_id: p.id, name: p.name, qty: n, price: p.price });
-      askProduct();
-    }]).concat([['Otra cantidad', () => askText('Cantidad', v => {
-      order.items.push({ product_id: p.id, name: p.name, qty: Math.max(1, parseInt(v) || 1), price: p.price });
-      askProduct();
-    })]]));
+  function renderMenu(scrollTop = true) {
+    if (!products.length) {
+      menuBox.innerHTML = '<div class="card">Todavía no hay productos cargados.</div>';
+      return;
+    }
+    if (!cat) {
+      menuBox.innerHTML = `<div class="menu-grid">${categories.map(c => `
+        <button class="menu-card" data-menu-cat="${esc(c.name)}">
+          ${categoryArt(c.name)}
+          <b>${esc(c.name)}</b>
+          <small>${c.count} producto${c.count === 1 ? '' : 's'}</small>
+        </button>`).join('')}</div>`;
+      menuBox.querySelectorAll('[data-menu-cat]').forEach(b => b.onclick = () => {
+        cat = b.dataset.menuCat;
+        say(cat, 'me');
+        renderMenu();
+      });
+    } else {
+      const list = products.filter(p => (p.menu_category || 'Panadería') === cat);
+      menuBox.innerHTML = `
+        <button class="btn ghost small" id="menu-back">← Categorías</button>
+        <div class="cat-head">${categoryArt(cat)}<h2>${esc(cat)}</h2></div>
+        <div class="product-grid">${list.map(p => `
+          <article class="product-card">
+            ${categoryArt(cat)}
+            <h3>${esc(p.name)}</h3>
+            <p class="price-pill">${money(p.price)}</p>
+            ${cartQty(p.id) ? `<p class="in-cart">En tu pedido: ${cartQty(p.id)}</p>` : ''}
+            <button class="btn small block" data-add="${p.id}">Agregar</button>
+          </article>`).join('') || '<div class="card">Sin productos en esta categoría.</div>'}
+        </div>`;
+      $('#menu-back').onclick = () => { cat = null; renderMenu(); };
+      menuBox.querySelectorAll('[data-add]').forEach(b => b.onclick = () => {
+        const p = products.find(x => x.id == b.dataset.add);
+        const existing = order.items.find(i => i.product_id === p.id);
+        if (existing) existing.qty++;
+        else order.items.push({ product_id: p.id, name: p.name, qty: 1, price: p.price });
+        banner('Agregado: ' + p.name);
+        renderCart(); renderMenu(false);
+      });
+    }
+    if (scrollTop) window.scrollTo(0, 0);
+  }
+  function askProduct() {
+    say(`¡Hola! Bienvenido a ${bakery.name}. Elige una categoría del menú y agrega lo que quieras pedir.`);
+    renderMenu();
+    renderCart();
   }
   function askName() { say('¿A nombre de quién es el pedido?');
     askText('Tu nombre', v => { order.customer_name = v; askPhone(); }); }
@@ -289,7 +385,7 @@ async function adminApp() {
   try { bakery = (await api('/api/me')).bakery; } catch {}
   if (!bakery) return authScreen();
   let tab = 'hoy';
-  let invCat = '', costosCat = '';
+  let invCat = '', costosCat = '', invSearch = '';
   let pendingBadge = 0;
   // Alertas del administrador: pregunta cada 12 s si entró un pedido
   // nuevo; si sí, suena, sale el aviso y se marca la pestaña Pedidos.
@@ -347,7 +443,7 @@ async function adminApp() {
     const s = await api('/api/summary');
     const link = location.origin + '/p/' + bakery.slug;
     shell(`
-      <div class="card"><h3>💬 Pedidos por chat — Tu agente personal</h3>
+      <div class="card"><h3>💬 Pedidos por chat</h3>
       <p class="muted">Comparte este enlace con tus clientes (WhatsApp, Instagram o QR en el local).
       Al abrirlo pueden agregarlo como icono en su teléfono y pedir por el chat.
       El pedido llega guardado aquí, sin pasar por WhatsApp.</p>
@@ -396,7 +492,7 @@ async function adminApp() {
       <div class="card" id="order-${o.id}">
         <div class="row"><b>#${o.id} ${esc(o.customer_name)}</b>
         <span class="badge b-${o.status}">${o.status}</span></div>
-        <p class="muted">${o.source === 'chat' ? '💬 Por chat (Tu agente personal)' : '✍️ Manual'} ·
+        <p class="muted">${o.source === 'chat' ? '💬 Por chat' : '✍️ Manual'} ·
         ${esc(o.date)} ${esc(o.time)} · ${o.fulfillment === 'delivery' ? '🛵 ' + esc(o.address) : '🏪 Retiro'}
         ${o.phone ? ' · 📞 ' + esc(o.phone) : ''}</p>
         ${o.items.map(i => `<div class="row"><span>${i.qty} × ${esc(i.product_name)}</span>
@@ -486,7 +582,7 @@ async function adminApp() {
 
   async function viewChat() {
     const { conversations } = await api('/api/conversations');
-    shell('<h2>💬 Conversaciones — Tu agente personal</h2>' +
+    shell('<h2>💬 Conversaciones</h2>' +
       (conversations.length ? conversations.map(c => `
       <div class="card"><div class="row"><b>${esc(c.customer_name)}</b>
       <span><span class="muted">Pedido #${c.order_id || '—'}</span>
@@ -527,6 +623,10 @@ async function adminApp() {
       <p class="muted" id="p-cost-help">Elaborado sin receta: costo manual. Con receta, el costo sale de los ingredientes.</p></div>
       <div><label>Precio de venta $</label><input id="p-price" type="number" step="0.01" value="0">
       <p class="muted" id="p-gain"></p></div></div>
+      <div id="p-gainpct-row" hidden><label>% de ganancia sobre el costo (reventa)</label>
+      <input id="p-gain-pct" type="number" step="0.1" min="0" value="0">
+      <p class="muted">Si pones un % (ej. 50), el precio de venta se calcula solo:
+      costo + ese % de ganancia. Déjalo en 0 para poner el precio a mano.</p></div>
       <div class="grid2"><div><label>Stock</label><input id="p-stock" type="number" step="0.1" value="0"></div>
       <div><label>Mínimo</label><input id="p-min" type="number" step="0.1" value="0"></div></div>
       <h3>🗺️ Mapa de compras</h3>
@@ -546,16 +646,41 @@ async function adminApp() {
       <p class="muted" id="p-pack-help">Si llenas la presentación, el precio unitario se calcula solo: precio de la presentación ÷ cantidad.</p>
       <button class="btn block" id="p-add">Agregar</button>
       <button class="btn ghost block" id="p-cancel" hidden>Cancelar edición</button></div>` +
-      (categories.length ? `<div class="card"><label>Filtrar por categoría</label>
-        <select id="inv-cat"><option value="">Todas las categorías</option>
-        ${categories.map(c => `<option value="${esc(c)}" ${invCat === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
-        </select></div>` : '') +
-      [['producto', '🥐 Elaborados de la panadería'], ['vivere', '🛒 Víveres (reventa)'],
-       ['preelaborado', '🍯 Pre-elaborados (sub-recetas)'],
-       ['ingrediente', '🧂 Ingredientes']].map(([kind, title]) => {
-        const list = products.filter(p => p.kind === kind && (!invCat || p.category === invCat));
+      `<div class="card"><label>Buscar en el inventario</label>
+        <input id="inv-search" placeholder="Nombre, categoría o proveedor…" value="${esc(invSearch)}">
+        <div class="menu-grid admin-menu">
+          <button class="menu-card ${!invCat ? 'on' : ''}" data-inv-cat="">
+            ${categoryArt('Víveres')}<b>Todo</b><small>${products.length} artículos</small></button>
+          ${[...new Set(products.filter(p => p.kind === 'producto' || p.kind === 'vivere')
+              .map(p => p.menu_category || 'Panadería'))]
+            .sort((a, b) => (MENU_CATEGORIES.indexOf(a) < 0 ? 99 : MENU_CATEGORIES.indexOf(a)) -
+                            (MENU_CATEGORIES.indexOf(b) < 0 ? 99 : MENU_CATEGORIES.indexOf(b)))
+            .map(c => `<button class="menu-card ${invCat === c ? 'on' : ''}" data-inv-cat="${esc(c)}">
+              ${categoryArt(c)}<b>${esc(c)}</b>
+              <small>${products.filter(p => p.menu_category === c).length} productos</small></button>`).join('')}
+        </div></div>` +
+      (() => {
+        const q = invSearch.trim().toLowerCase();
+        const match = p => !q || [p.name, p.category, p.menu_category, p.supplier]
+          .join(' ').toLowerCase().includes(q);
+        const groups = [];
+        const sellable = products.filter(p =>
+          (p.kind === 'producto' || p.kind === 'vivere') && match(p) &&
+          (!invCat || p.menu_category === invCat));
+        for (const c of [...new Set(sellable.map(p => p.menu_category || 'Panadería'))]
+          .sort((a, b) => (MENU_CATEGORIES.indexOf(a) < 0 ? 99 : MENU_CATEGORIES.indexOf(a)) -
+                          (MENU_CATEGORIES.indexOf(b) < 0 ? 99 : MENU_CATEGORIES.indexOf(b))))
+          groups.push([c, sellable.filter(p => (p.menu_category || 'Panadería') === c)]);
+        if (!invCat) {
+          groups.push(['🍯 Pre-elaborados (sub-recetas)',
+            products.filter(p => p.kind === 'preelaborado' && match(p))]);
+          groups.push(['🧂 Ingredientes',
+            products.filter(p => p.kind === 'ingrediente' && match(p))]);
+        }
+        return groups;
+      })().map(([title, list]) => {
         if (!list.length) return '';
-        return `<h2>${title} (${list.length})</h2>` + list.map(p => `<div class="card"><div class="row">
+        return `<div class="cat-head">${categoryArt(title)}<h2>${esc(title)} (${list.length})</h2></div>` + list.map(p => `<div class="card"><div class="row">
         <span><b>${esc(p.name)}</b>
         ${p.stock <= p.min_stock ? '<span class="badge b-low">Stock bajo</span>' : ''}
         ${p.loss ? '<span class="badge b-low">⚠️ PÉRDIDA</span>' : ''}</span>
@@ -575,6 +700,7 @@ async function adminApp() {
         ${p.pack_qty > 0 ? `Presentación: ${p.pack_qty} ${esc(p.pack_unit || p.unit)} por ${money(p.pack_price)} → precio unitario <b>${money(p.unit_cost)}</b> · ` : ''}
         ${p.loss_pct > 0 ? `Rendimiento ${Math.round(p.factor_rendimiento * 100)}% (pérdida ${p.loss_pct}%) → precio final utilizable <b>${money(p.usable_cost)}</b> · ` : ''}
         ${p.kind === 'preelaborado' && p.recipe ? `Costo por ${esc(p.unit)}: <b>${money(p.real_cost)}</b> · ` : ''}
+        ${p.kind === 'vivere' && p.gain_pct > 0 ? `Ganancia puesta: <b>${p.gain_pct}%</b> sobre el costo · ` : ''}
         ${p.kind === 'vivere' && p.pack_qty > 0 ? `Ganancia por bulto: <b>${money(p.profit_bulto)}</b> · ` : ''}
         ${p.price > 0 ? `Precio: ${money(p.price)}` : ''}</p>
         <div class="row"><span class="muted">Administrar</span><span>
@@ -585,6 +711,14 @@ async function adminApp() {
     // Etiquetas según el tipo elegido + ganancia automática del vívere
     const kindHelp = () => {
       const k = $('#p-kind').value;
+      $('#p-gainpct-row').hidden = k !== 'vivere';
+      if (k === 'vivere' && Number($('#p-gain-pct').value) > 0) {
+        const qty = Number($('#p-pack-qty').value) || 0;
+        const pp = Number($('#p-pack-price').value) || 0;
+        const unit = qty > 0 && pp > 0 ? pp / qty : Number($('#p-cost').value) || 0;
+        if (unit > 0) $('#p-price').value =
+          (unit * (1 + Number($('#p-gain-pct').value) / 100)).toFixed(2);
+      }
       $('#p-cost-label').textContent = k === 'vivere'
         ? 'Precio de compra al proveedor $' : 'Costo por unidad $';
       $('#p-cost-help').textContent = k === 'vivere'
@@ -616,9 +750,18 @@ async function adminApp() {
     $('#p-kind').onchange = kindHelp;
     $('#p-cost').oninput = kindHelp;
     $('#p-price').oninput = kindHelp;
-    ['p-pack-qty', 'p-pack-price', 'p-loss'].forEach(id => $('#' + id).oninput = packHelp);
-    const invCatSel = $('#inv-cat');
-    if (invCatSel) invCatSel.onchange = () => { invCat = invCatSel.value; render(); };
+    $('#p-gain-pct').oninput = kindHelp;
+    ['p-pack-qty', 'p-pack-price', 'p-loss'].forEach(id =>
+      $('#' + id).oninput = () => { packHelp(); kindHelp(); });
+    document.querySelectorAll('[data-inv-cat]').forEach(b => b.onclick = () => {
+      invCat = b.dataset.invCat; render();
+    });
+    const invSearchEl = $('#inv-search');
+    if (invSearchEl) invSearchEl.oninput = () => {
+      invSearch = invSearchEl.value;
+      clearTimeout(invSearchEl._t);
+      invSearchEl._t = setTimeout(render, 350);
+    };
     kindHelp(); packHelp();
     let editingId = null;
     const form = () => ({
@@ -627,7 +770,8 @@ async function adminApp() {
       stock: $('#p-stock').value, min_stock: $('#p-min').value,
       category: $('#p-category').value, supplier: $('#p-supplier').value,
       pack_qty: $('#p-pack-qty').value, pack_unit: $('#p-pack-unit').value,
-      pack_price: $('#p-pack-price').value, loss_pct: $('#p-loss').value });
+      pack_price: $('#p-pack-price').value, loss_pct: $('#p-loss').value,
+      gain_pct: $('#p-gain-pct').value });
     $('#p-add').onclick = async () => {
       if (editingId)
         await api('/api/products/' + editingId, { method: 'PUT', body: form() });
@@ -651,6 +795,7 @@ async function adminApp() {
       $('#p-pack-unit').value = p.pack_unit || '';
       $('#p-pack-price').value = p.pack_price || 0;
       $('#p-loss').value = p.loss_pct || 0;
+      $('#p-gain-pct').value = p.gain_pct || 0;
       $('#p-add').textContent = 'Guardar cambios';
       $('#p-cancel').hidden = false;
       kindHelp();
@@ -670,7 +815,8 @@ async function adminApp() {
 
   async function viewCostos() {
     const { products: allProducts, viveres: allViveres = [], preelaborados = [],
-            ingredients, summary = {}, categories = [] } = await api('/api/costs');
+            ingredients, summary = {}, categories = [], overhead = {} } =
+      await api('/api/costs');
     const products = allProducts.filter(p => !costosCat || p.category === costosCat);
     const viveres = allViveres.filter(p => !costosCat || p.category === costosCat);
     const preList = preelaborados.filter(p => !costosCat || p.category === costosCat);
@@ -687,6 +833,28 @@ async function adminApp() {
         &nbsp; 🔴 ${summary.semaforo?.rojo || 0}</p>
         <p class="muted">🟢 margen 30% o más · 🟡 10% a 29% · 🔴 menos de 10% o pérdida</p></div>
       </div>` +
+      `<div class="card overhead-card"><h3>🏭 Costos fijos del mes (gastos del negocio)</h3>
+        <p class="muted">Agua, gas, luz, salarios, punto de venta, internet y alquiler
+        se reparten entre las unidades elaboradas del mes y se suman al costo de cada
+        producto, para que el precio de venta cubra todo y no haya pérdidas.</p>
+        <div class="grid2">
+          <div><label>Agua $/mes</label><input id="oh-agua" type="number" step="0.01" value="${overhead.agua || 0}"></div>
+          <div><label>Gas $/mes</label><input id="oh-gas" type="number" step="0.01" value="${overhead.gas || 0}"></div>
+          <div><label>Luz / electricidad $/mes</label><input id="oh-luz" type="number" step="0.01" value="${overhead.luz || 0}"></div>
+          <div><label>Salarios de empleados $/mes</label><input id="oh-salarios" type="number" step="0.01" value="${overhead.salarios || 0}"></div>
+          <div><label>Punto de venta $/mes</label><input id="oh-punto" type="number" step="0.01" value="${overhead.punto_venta || 0}"></div>
+          <div><label>Internet $/mes</label><input id="oh-internet" type="number" step="0.01" value="${overhead.internet || 0}"></div>
+          <div><label>Alquiler $/mes</label><input id="oh-alquiler" type="number" step="0.01" value="${overhead.alquiler || 0}"></div>
+          <div><label>Otros gastos $/mes</label><input id="oh-otros" type="number" step="0.01" value="${overhead.otros || 0}"></div>
+          <div><label>Unidades elaboradas al mes (estimado)</label>
+          <input id="oh-unidades" type="number" step="1" value="${overhead.unidades_mes || 0}"></div>
+          <div><label>Margen meta % (precio al público)</label>
+          <input id="oh-meta" type="number" step="1" min="0" max="90" value="${overhead.target_margin_pct ?? 40}"></div>
+        </div>
+        <p class="muted">Total fijo del mes: <b>${money(overhead.monthly_total)}</b> ·
+        por unidad elaborada: <b>${money(overhead.per_unit)}</b>
+        ${overhead.unidades_mes ? `(${money(overhead.monthly_total)} ÷ ${overhead.unidades_mes} unidades)` : '— pon las unidades del mes para repartirlo'}</p>
+        <button class="btn block" id="oh-save">Guardar costos fijos y recalcular</button></div>` +
       (categories.length ? `<div class="card"><label>Filtrar por categoría</label>
         <select id="costos-cat"><option value="">Todas las categorías</option>
         ${categories.map(c => `<option value="${esc(c)}" ${costosCat === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
@@ -716,11 +884,15 @@ async function adminApp() {
         <div class="row"><span>Extras (gas/luz, empaque, mano de obra)</span><span>${money(d.extras_batch)}</span></div>
         <div class="row"><span>Costo total de la tanda</span><b>${money(d.batch_cost)}</b></div>`
         : '<p class="muted">Sin receta: se usa el costo manual. Agrega la receta (pan, dulces, galletas, pan de jamón, cachitos…) para el costo real.</p>'}
-        <div class="row"><span>Costo real por unidad</span><b>${money(p.real_cost)}</b></div>
-        <div class="row"><span>Precio de venta</span><span>${money(p.price)}</span></div>
+        <div class="row"><span>Costo directo (ingredientes + extras)</span><span>${money(p.direct_cost)}</span></div>
+        <div class="row"><span>Costos fijos asignados (agua, gas, luz, salarios, punto de venta, internet…)</span><span>${money(p.overhead_cost_unit)}</span></div>
+        <div class="row"><span>Costo total real por unidad</span><b>${money(p.real_cost)}</b></div>
+        <div class="row"><span>Precio de venta al público</span><span>${money(p.price)}</span></div>
+        <div class="row"><span>Precio sugerido (margen meta ${Math.round(p.target_margin_pct ?? 40)}%)</span><b>${money(p.suggested_meta)}</b></div>
         <div class="row"><span>Ganancia por unidad</span>
           <b class="${p.profit < 0 ? 'err' : 'ok'}">${money(p.profit)}</b></div>
-        <p class="muted">Precio sugerido: margen 30% → ${money(p.suggested[30])} ·
+        <p class="muted">Margen ${Math.round(p.margin_pct)}% · CMV (costo/precio) ${Math.round(p.cmv_pct || 0)}% ·
+        Precio sugerido: margen 30% → ${money(p.suggested[30])} ·
         40% → ${money(p.suggested[40])} · 50% → ${money(p.suggested[50])}</p>
         <div class="row"><span class="muted">Receta</span><span>
           <button class="btn ghost small" data-recipe="${p.id}">🧾 ${p.recipe ? 'Editar receta' : 'Agregar receta'}</button>
@@ -763,6 +935,7 @@ async function adminApp() {
         <div class="row"><span>Precio de venta</span><span>${money(p.price)}</span></div>
         <div class="row"><span>Ganancia por unidad</span>
           <b class="${p.profit < 0 ? 'err' : 'ok'}">${money(p.profit)}</b></div>
+        ${p.gain_pct > 0 ? `<div class="row"><span>% de ganancia puesto</span><span>${p.gain_pct}% sobre el costo</span></div>` : ''}
         <div class="row"><span>Stock</span><span>${p.stock} ${esc(p.unit)}
           ${p.stock <= p.min_stock ? '<span class="badge b-low">Stock bajo</span>' : ''}</span></div>
         ${p.pack_qty > 0 ? `<div class="row"><span>Presentación / bulto</span>
@@ -780,6 +953,23 @@ async function adminApp() {
       : '<div class="card muted">Todavía no hay víveres. Agrégalos en Inventario como tipo «Vívere / reventa».</div>'));
     const costosCatSel = $('#costos-cat');
     if (costosCatSel) costosCatSel.onchange = () => { costosCat = costosCatSel.value; render(); };
+    const ohSave = $('#oh-save');
+    if (ohSave) ohSave.onclick = async () => {
+      const r = await api('/api/settings', { method: 'PUT', body: {
+        oh_agua: Number($('#oh-agua').value) || 0,
+        oh_gas: Number($('#oh-gas').value) || 0,
+        oh_luz: Number($('#oh-luz').value) || 0,
+        oh_salarios: Number($('#oh-salarios').value) || 0,
+        oh_punto_venta: Number($('#oh-punto').value) || 0,
+        oh_internet: Number($('#oh-internet').value) || 0,
+        oh_alquiler: Number($('#oh-alquiler').value) || 0,
+        oh_otros: Number($('#oh-otros').value) || 0,
+        oh_unidades_mes: Number($('#oh-unidades').value) || 0,
+        target_margin_pct: Number($('#oh-meta').value) || 0 } });
+      bakery = r.bakery;
+      banner('✅ Costos fijos guardados, precios recalculados');
+      render();
+    };
     document.querySelectorAll('[data-del-vivere]').forEach(b => b.onclick = async () => {
       if (confirm('¿Eliminar este vívere para siempre?')) {
         await api('/api/products/' + b.dataset.delVivere, { method: 'DELETE' });
@@ -957,7 +1147,7 @@ function authScreen() {
       <div style="text-align:center;padding:36px 0 8px"><div style="font-size:56px">🍞</div>
       <h1>Panadería Artesanal</h1>
       <p class="muted">Pedidos, inventario, costos y clientes.<br>
-      Tu agente personal atiende el chat de tus clientes.</p></div>
+      El chat atiende los pedidos de tus clientes.</p></div>
       <div class="card">
       ${mode === 'register' ? '<label>Nombre de la panadería</label><input id="a-name" placeholder="Ej. Panadería La Espiga">' : ''}
       <label>Correo</label><input id="a-email" type="email" autocomplete="email">

@@ -55,3 +55,32 @@ nav.tabs button{position:relative}
 .sem-verde{background:#d1fae5;color:#065f46}
 .sem-amarillo{background:#fef3c7;color:#92400e}
 .sem-rojo{background:#fee2e2;color:#991b1b}
+
+/* Menú por categorías y diseño atractivo */
+header.top.hero{background:linear-gradient(135deg,#8a3d12,#b3541e 55%,#d97b36)}
+.customer-wrap{max-width:720px}
+.menu-hero{background:linear-gradient(135deg,#fff,#ffe9d2);border:1px solid var(--line);border-radius:18px;padding:18px;margin:14px 0;box-shadow:0 4px 16px rgba(179,84,30,.10)}
+.menu-hero h2{margin:0 0 6px;font-size:22px}
+.menu-hero p{color:var(--muted)}
+.menu-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;margin:14px 0}
+.menu-card{background:#fff;border:2px solid var(--line);border-radius:18px;padding:16px 10px;cursor:pointer;text-align:center;color:var(--ink);box-shadow:0 3px 12px rgba(43,26,16,.07);transition:transform .15s,border-color .15s}
+.menu-card:hover,.menu-card:active{transform:translateY(-2px);border-color:var(--brand)}
+.menu-card.on{border-color:var(--brand);background:#fff3e6}
+.menu-card b{display:block;font-size:16px;margin-top:6px}
+.menu-card small{color:var(--muted)}
+.cat-art{width:92px;height:92px;max-width:100%}
+.admin-menu .cat-art{width:64px;height:64px}
+.cat-head{display:flex;align-items:center;gap:12px;margin:20px 0 8px}
+.cat-head .cat-art{width:56px;height:56px}
+.cat-head h2{margin:0;font-size:21px}
+.product-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:12px}
+.product-card{background:#fff;border:1px solid var(--line);border-radius:18px;padding:14px;text-align:center;box-shadow:0 3px 12px rgba(43,26,16,.07)}
+.product-card .cat-art{width:76px;height:76px}
+.product-card h3{font-size:16px;min-height:38px}
+.price-pill{display:inline-block;background:#fff3e6;color:var(--brand);border:1.5px solid #f3cfae;border-radius:99px;padding:6px 12px;font-weight:800;margin:6px 0 10px}
+.in-cart{color:var(--ok);font-weight:700;font-size:13px;margin-bottom:8px}
+.cart-card{border:2px solid var(--brand);background:#fffdf9;position:sticky;bottom:12px;z-index:5;box-shadow:0 8px 24px rgba(43,26,16,.16)}
+.qty-ctl{display:flex;align-items:center;gap:8px}
+.total-row{font-size:17px}
+.overhead-card{border:2px solid #f3cfae;background:linear-gradient(180deg,#fff,#fff8f0)}
+@media(max-width:420px){.menu-grid,.product-grid{grid-template-columns:1fr 1fr}.cat-art{width:76px;height:76px}}

@@ -1,7 +1,7 @@
 {
   "name": "panaderia-app",
   "version": "1.0.0",
-  "description": "Micro app multi-negocio para panaderías artesanales con chat Tu agente personal",
+  "description": "Micro app multi-negocio para panaderías artesanales con menú por categorías y chat de pedidos",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",

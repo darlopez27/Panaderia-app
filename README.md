@@ -4,7 +4,7 @@ Aplicación completa y conectada para panaderías artesanales, lista para
 montar **gratis en Render** y probar desde el teléfono.
 
 - **Cliente:** abre el enlace de su panadería, lo agrega como **icono en su
-  teléfono** y pide por el chat **«Tu agente personal»**. El pedido queda
+  teléfono** y pide por el chat **el chat de pedidos**. El pedido queda
   **guardado directamente en la aplicación de la panadería** (no va a WhatsApp).
 - **Administrador (dueño):** Hoy, Pedidos, Chat/Conversaciones, Inventario,
   Costos y precios, Clientes y Ajustes con número de WhatsApp.
@@ -134,3 +134,24 @@ npm test
   conocida) y la variante; todos los montos se muestran en $ y Bs.
   En Ajustes se puede poner tasa manual (0 = automática).
 - **Ganancia por bulto** en víveres y **margen promedio final** en Costos.
+
+
+## Menú por categorías y finanzas completas
+
+- El cliente ve primero un **menú con ilustraciones**: Panadería,
+  Pastelería, Charcutería, Víveres y Bebidas no alcohólicas (y cualquier
+  categoría propia). Al tocar una categoría salen sus productos con precio
+  en $ y Bs, carrito y confirmación por el chat. Solo se muestra el nombre
+  de la panadería.
+- El botón **Instalar** desaparece cuando la aplicación ya está instalada
+  en el teléfono (modo standalone / evento de instalación).
+- En **Costos** se cargan los **costos fijos del mes**: agua, gas, luz,
+  salarios de empleados, punto de venta, internet, alquiler y otros, más
+  las unidades elaboradas estimadas al mes. Ese total se reparte por unidad
+  y se suma al costo de la receta (ingredientes con cantidades y precios +
+  extras), dando costo total real, precio de venta al público sugerido
+  según margen meta, ganancia por producto, margen, CMV y semáforo.
+- En reventa (víveres) se puede poner el **% de ganancia** sobre el costo
+  del proveedor y el precio de venta se calcula solo; o precio manual.
+- El **Inventario** del administrador también va agrupado por el menú de
+  categorías, con buscador, para que muchos productos no tapen la pantalla.
