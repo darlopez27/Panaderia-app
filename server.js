@@ -4,6 +4,8 @@
 const express = require('express');
 const crypto = require('crypto');
 const path = require('path');
+const net = require('net');
+const tls = require('tls');
 
 const app = express();
 app.use(express.json({ limit: '256kb' }));
@@ -86,6 +88,17 @@ async function initDb() {
     `CREATE TABLE IF NOT EXISTS recipe_items (
       id ${S}, recipe_id INTEGER NOT NULL, ingredient_id INTEGER NOT NULL,
       qty REAL NOT NULL)`,
+    // Recuperación de cuenta: solo se guarda el hash del token, nunca
+    // el token en claro. Vence en 1 hora y sirve una sola vez.
+    // Compras / reabastecimiento de insumos: cada entrada suma stock.
+    `CREATE TABLE IF NOT EXISTS insumo_purchases (
+      id ${S}, bakery_id INTEGER NOT NULL, product_id INTEGER NOT NULL,
+      qty REAL NOT NULL, supplier TEXT DEFAULT '', cost REAL DEFAULT 0,
+      date TEXT DEFAULT '', created TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS password_resets (
+      id ${S}, bakery_id INTEGER NOT NULL, token_hash TEXT NOT NULL,
+      expires_at TEXT NOT NULL, used INTEGER DEFAULT 0,
+      created TEXT NOT NULL)`,
   ];
   for (const t of tables) await db.run(t);
   // Migraciones para bases ya creadas (Render): columnas nuevas.
@@ -213,38 +226,15 @@ app.get('/api/rate', wrap(async (req, res) => {
   res.json({ rate: effectiveRates(null) });
 }));
 
-const OVERHEAD_FIELDS = ['oh_agua','oh_gas','oh_luz','oh_salarios',
-  'oh_punto_venta','oh_internet','oh_alquiler','oh_otros'];
-function overheadOf(bakery) {
-  const b = bakery || {};
-  const monthly = OVERHEAD_FIELDS.reduce((a, f) => a + Math.max(0, +b[f] || 0), 0);
-  const units = Math.max(0, +b.oh_unidades_mes || 0);
-  return {
-    agua: Math.max(0, +b.oh_agua || 0), gas: Math.max(0, +b.oh_gas || 0),
-    luz: Math.max(0, +b.oh_luz || 0), salarios: Math.max(0, +b.oh_salarios || 0),
-    punto_venta: Math.max(0, +b.oh_punto_venta || 0),
-    internet: Math.max(0, +b.oh_internet || 0),
-    alquiler: Math.max(0, +b.oh_alquiler || 0),
-    otros: Math.max(0, +b.oh_otros || 0),
-    monthly_total: monthly, unidades_mes: units,
-    per_unit: units > 0 ? monthly / units : 0,
-    target_margin_pct: Math.min(90, Math.max(0,
-      b.target_margin_pct === undefined || b.target_margin_pct === null
-        ? 40 : +b.target_margin_pct || 0)),
-  };
-}
 async function getBakery(id) {
   const rows = await db.run(
-    `SELECT id,name,slug,email,whatsapp,tasa_bcv,tasa_variante,
-       oh_agua,oh_gas,oh_luz,oh_salarios,oh_punto_venta,oh_internet,
-       oh_alquiler,oh_otros,oh_unidades_mes,target_margin_pct
+    `SELECT id,name,slug,email,whatsapp,tasa_bcv,tasa_variante
      FROM bakeries WHERE id=?`, [id]);
   if (!rows[0]) return null;
   const rates = effectiveRates(rows[0]);
   rows[0].tasa_bcv_efectiva = rates.tasa_bcv;
   rows[0].tasa_variante_efectiva = rates.tasa_variante;
   rows[0].rate = rates;
-  rows[0].overhead = overheadOf(rows[0]);
   return rows[0];
 }
 
@@ -280,6 +270,183 @@ app.post('/api/logout', (req, res) => {
   res.json({ ok: true });
 });
 
+// ---------- Recuperación de cuenta (correo y clave olvidados) ----------
+// Seguridad: la respuesta es siempre la misma exista o no la cuenta
+// (nadie puede averiguar qué correos están registrados), el enlace
+// nunca se muestra en pantalla y el token vence en 1 hora y sirve
+// una sola vez. El enlace llega por correo solo si el servidor tiene
+// SMTP configurado (SMTP_HOST/PORT/USER/PASS/FROM en el entorno).
+const recoveryAttempts = new Map(); // ip+endpoint -> [timestamps]
+function recoveryRateLimited(req, endpoint) {
+  const key = (req.ip || req.socket.remoteAddress || '?') + '|' + endpoint;
+  const cutoff = Date.now() - 15 * 60e3;
+  const list = (recoveryAttempts.get(key) || []).filter(t => t > cutoff);
+  list.push(Date.now());
+  recoveryAttempts.set(key, list);
+  return list.length > 10; // máximo 10 intentos cada 15 minutos
+}
+const smtpConfigured = () => Boolean(process.env.SMTP_HOST &&
+  process.env.SMTP_USER && process.env.SMTP_PASS);
+function appBaseUrl(req) {
+  if (process.env.APP_URL) return process.env.APP_URL.replace(/\/+$/, '');
+  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  const host = req.headers['x-forwarded-host'] || req.headers.host || '';
+  return proto + '://' + host;
+}
+// Cliente SMTP mínimo (sin dependencias): EHLO, STARTTLS si el puerto
+// es 587, AUTH LOGIN y envío del mensaje.
+function sendSmtpMail(to, subject, text) {
+  return new Promise((resolve) => {
+    const host = process.env.SMTP_HOST;
+    const port = Number(process.env.SMTP_PORT) || 587;
+    const user = process.env.SMTP_USER;
+    const pass = process.env.SMTP_PASS;
+    const from = process.env.SMTP_FROM || user;
+    let sock = port === 465
+      ? tls.connect({ host, port, servername: host })
+      : net.connect({ host, port });
+    let buf = '', step = 0, done = false;
+    const finish = (ok) => {
+      if (done) return; done = true;
+      try { sock.end(); } catch {}
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), 15000);
+    const send = (line) => sock.write(line + '\r\n');
+    const steps = [
+      () => send('EHLO panaderia-app'),
+      () => { // tras EHLO: STARTTLS si aplica
+        if (port !== 465 && process.env.SMTP_TLS !== 'off') send('STARTTLS');
+        else { step++; steps[step](); }
+      },
+      () => { // tras STARTTLS: envolver en TLS y EHLO otra vez
+        if (port !== 465 && process.env.SMTP_TLS !== 'off') {
+          sock.removeAllListeners('data');
+          sock = tls.connect({ socket: sock, servername: host });
+          sock.on('data', onData);
+          sock.on('error', () => finish(false));
+          sock.once('secureConnect', () => send('EHLO panaderia-app'));
+        } else { step++; steps[step](); }
+      },
+      () => send('AUTH LOGIN'),
+      () => send(Buffer.from(user).toString('base64')),
+      () => send(Buffer.from(pass).toString('base64')),
+      () => send('MAIL FROM:<' + from + '>'),
+      () => send('RCPT TO:<' + to + '>'),
+      () => send('DATA'),
+      () => {
+        send('From: ' + from);
+        send('To: ' + to);
+        send('Subject: ' + subject);
+        send('Content-Type: text/plain; charset=utf-8');
+        send('');
+        for (const line of text.split('\n'))
+          send(line.startsWith('.') ? '.' + line : line);
+        send('.');
+      },
+      () => { clearTimeout(timer); send('QUIT'); finish(true); },
+    ];
+    function onData(chunk) {
+      buf += chunk.toString('utf8');
+      let idx;
+      while ((idx = buf.indexOf('\r\n')) >= 0) {
+        const line = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        if (/^\d{3}-/.test(line)) continue; // respuesta multilínea
+        const code = Number(line.slice(0, 3));
+        if (code >= 400) { clearTimeout(timer); return finish(false); }
+        if (step < steps.length) steps[step++]();
+      }
+    }
+    sock.on('data', onData);
+    sock.on('error', () => { clearTimeout(timer); finish(false); });
+  });
+}
+const GENERIC_RESET_MSG =
+  'Si ese correo existe, te enviamos el enlace para crear una clave nueva. Revisa tu bandeja de entrada y el correo no deseado.';
+app.post('/api/forgot-password', wrap(async (req, res) => {
+  if (recoveryRateLimited(req, 'forgot-password'))
+    return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos y vuelve a intentar.' });
+  const email = String((req.body || {}).email || '').trim().toLowerCase();
+  const rows = email
+    ? await db.run('SELECT id,name,email FROM bakeries WHERE email=?', [email])
+    : [];
+  if (rows.length) {
+    const token = crypto.randomBytes(32).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    await db.run('UPDATE password_resets SET used=1 WHERE bakery_id=? AND used=0',
+      [rows[0].id]);
+    await db.run(
+      'INSERT INTO password_resets (bakery_id,token_hash,expires_at,used,created) VALUES (?,?,?,0,?)',
+      [rows[0].id, tokenHash, new Date(Date.now() + 3600e3).toISOString(), now()]);
+    const link = appBaseUrl(req) + '/restablecer?token=' + token;
+    if (smtpConfigured()) {
+      const sent = await sendSmtpMail(rows[0].email,
+        'Recupera tu clave — ' + rows[0].name,
+        'Hola. Pediste recuperar la clave de ' + rows[0].name + '.\n\n' +
+        'Abre este enlace para crear una clave nueva (vence en 1 hora):\n' +
+        link + '\n\nSi no fuiste tú, ignora este correo.');
+      if (!sent) console.error('No se pudo enviar el correo de recuperación a ' + rows[0].email);
+    } else {
+      // Sin SMTP el enlace no puede llegar al correo. Queda solo en el
+      // registro del servidor (Render → Logs) para el administrador;
+      // nunca se muestra en la pantalla.
+      console.log('RECUPERACION SIN SMTP: enlace para ' + rows[0].email + ' -> ' + link);
+    }
+  }
+  res.json({ ok: true, message: GENERIC_RESET_MSG,
+    email_configured: smtpConfigured() });
+}));
+app.post('/api/reset-password', wrap(async (req, res) => {
+  if (recoveryRateLimited(req, 'reset-password'))
+    return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos y vuelve a intentar.' });
+  const { token, password } = req.body || {};
+  if (!password || password.length < 6)
+    return res.status(400).json({ error: 'La clave nueva debe tener 6+ caracteres' });
+  const tokenHash = crypto.createHash('sha256')
+    .update(String(token || '')).digest('hex');
+  const rows = await db.run(
+    'SELECT * FROM password_resets WHERE token_hash=?', [tokenHash]);
+  const row = rows[0];
+  if (!row || row.used || new Date(row.expires_at).getTime() < Date.now())
+    return res.status(400).json({
+      error: 'Ese enlace ya no sirve: venció o ya se usó. Pide uno nuevo en «¿Olvidaste tu contraseña?»' });
+  await db.run('UPDATE bakeries SET pass_hash=? WHERE id=?',
+    [hashPass(password), row.bakery_id]);
+  await db.run('UPDATE password_resets SET used=1 WHERE bakery_id=?',
+    [row.bakery_id]);
+  res.json({ ok: true, message: 'Clave cambiada. Ya puedes entrar con tu clave nueva.' });
+}));
+const normName = (s) => String(s || '').toLowerCase().normalize('NFD')
+  .replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim();
+const onlyDigits = (s) => String(s || '').replace(/\D/g, '');
+function maskEmail(email) {
+  const [user, domain] = String(email).split('@');
+  if (!domain) return '***';
+  return (user[0] || '') + '***@' + domain;
+}
+app.post('/api/forgot-email', wrap(async (req, res) => {
+  if (recoveryRateLimited(req, 'forgot-email'))
+    return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos y vuelve a intentar.' });
+  const name = normName((req.body || {}).name);
+  const phone = onlyDigits((req.body || {}).phone || (req.body || {}).whatsapp);
+  let hint = null;
+  if (name && phone.length >= 7) {
+    const rows = await db.run('SELECT name,email,whatsapp FROM bakeries');
+    const match = rows.find(r => {
+      const wa = onlyDigits(r.whatsapp);
+      // 04141234567 y 584141234567 son el mismo número: se comparan
+      // los últimos 10 dígitos.
+      return normName(r.name) === name && wa.length >= 7 &&
+        wa.slice(-10) === phone.slice(-10);
+    });
+    if (match) hint = maskEmail(match.email);
+  }
+  res.json({ ok: true, hint,
+    message: hint
+      ? 'Tu correo registrado es parecido a este: ' + hint
+      : 'No encontramos una panadería con ese nombre y ese número. Revisa que sean los mismos que registraste; si no pusiste WhatsApp en Ajustes, esta opción no puede ayudarte.' });
+}));
+
 app.get('/api/me', auth, wrap(async (req, res) => {
   const bakery = await getBakery(req.bakeryId);
   if (!bakery) return res.status(401).json({ error: 'Sesión inválida' });
@@ -291,342 +458,92 @@ app.put('/api/settings', auth, wrap(async (req, res) => {
   const b = req.body || {};
   const num = (k) => b[k] === undefined ? (cur[k] || 0) : Math.max(0, +b[k] || 0);
   await db.run(
-    `UPDATE bakeries SET name=?, whatsapp=?, tasa_bcv=?, tasa_variante=?,
-       oh_agua=?, oh_gas=?, oh_luz=?, oh_salarios=?, oh_punto_venta=?,
-       oh_internet=?, oh_alquiler=?, oh_otros=?, oh_unidades_mes=?,
-       target_margin_pct=? WHERE id=?`,
-    [b.name ?? cur.name, (b.whatsapp ?? cur.whatsapp).replace(/[^0-9+]/g, ''),
-     num('tasa_bcv'), num('tasa_variante'),
-     num('oh_agua'), num('oh_gas'), num('oh_luz'), num('oh_salarios'),
-     num('oh_punto_venta'), num('oh_internet'), num('oh_alquiler'),
-     num('oh_otros'), num('oh_unidades_mes'),
-     b.target_margin_pct === undefined
-       ? (cur.target_margin_pct ?? 40)
-       : Math.min(90, Math.max(0, +b.target_margin_pct || 0)),
-     req.bakeryId]);
+    `UPDATE bakeries SET name=?, whatsapp=?, tasa_bcv=?, tasa_variante=?
+     WHERE id=?`,
+    [String(b.name ?? cur.name).trim() || cur.name,
+     String(b.whatsapp ?? cur.whatsapp).replace(/[^0-9+]/g, ''),
+     num('tasa_bcv'), num('tasa_variante'), req.bakeryId]);
   res.json({ bakery: await getBakery(req.bakeryId) });
 }));
 
-// ---------- Productos vendibles / fichas / ingredientes / costos ----------
-// Diseño de costos (para que no haya pérdidas):
-// costo tanda = ingredientes (cantidad × costo por unidad del ingrediente)
-//             + extras (gas/luz + empaque + mano de obra + otros)
-// unidades vendibles = rendimiento × (1 − merma%)
-// costo por unidad = costo tanda / unidades vendibles
-// Si el precio <= costo por unidad => pérdida (alerta roja).
-// Sin receta se usa el costo manual del producto.
+// ---------- Productos e Inventario de Insumos ----------
+// App simple: el producto se carga con nombre, categoría, precio de
+// venta y stock. Los insumos (materia prima y empaques) no se venden:
+// viven en su inventario con existencias y compras.
 const MENU_CATEGORIES = ['Panadería', 'Pastelería', 'Charcutería',
-  'Víveres', 'Bebidas no alcohólicas'];
-const CATEGORIES = [...MENU_CATEGORIES, 'Lácteos y huevos', 'Carnes rojas y blancas', 'Pescados y mariscos',
-  'Frutas y vegetales', 'Granos y cereales', 'Aceites, grasas y vinagres',
-  'Especias y condimentos', 'Salsas y aderezos envasados', 'Azúcares y edulcorantes',
-  'Procesados', 'Pre-elaborado', 'Bebidas (no alcohólicas)', 'Bebidas alcohólicas',
-  'Envases y desechables', 'Limpieza y sanitización', 'Panadería', 'Dulces y galletas',
-  'Víveres', 'Otros'];
-// Semáforo de costos: verde margen >= 30%, amarillo 10% a <30%,
-// rojo margen < 10% o pérdida.
-// Categoría del menú del cliente: la que asignó el administrador si es
-// del menú; si no, se deduce del tipo/categoría técnica. Categorías
-// propias también aparecen como menú aparte.
+  'Bebidas', 'Víveres'];
 function menuCategory(p) {
   const c = (p.category || '').trim();
   if (MENU_CATEGORIES.includes(c)) return c;
-  if (/bebida/i.test(c)) return 'Bebidas no alcohólicas';
+  if (/bebida|refresco|malta|gaseosa|leche|jugo/i.test(c)) return 'Bebidas';
   if (/charcuter|queso|jam[oó]n|embutid/i.test(c)) return 'Charcutería';
   if (/dulce|pastel|torta|galleta|reposter/i.test(c)) return 'Pastelería';
+  if (/v[ií]vere/i.test(c)) return 'Víveres';
   if (c && p.kind !== 'ingrediente' && p.kind !== 'preelaborado') return c;
   return p.kind === 'vivere' ? 'Víveres' : 'Panadería';
 }
-function semaforo(p) {
-  if (p.kind !== 'producto' && p.kind !== 'vivere') return null;
-  if (p.loss || !(p.price > 0) || p.margin_pct < 10) return 'rojo';
-  if (p.margin_pct < 30) return 'amarillo';
-  return 'verde';
-}
+const isSellable = p => p.kind === 'producto' || p.kind === 'vivere';
+const isInsumo = p => p.kind === 'ingrediente' || p.kind === 'preelaborado';
 async function enrichedProducts(bakeryId) {
   const bakery = await getBakery(bakeryId);
-  const overhead = overheadOf(bakery);
   const rates = effectiveRates(bakery);
-  const tasaBcv = rates.tasa_bcv, tasaVariante = rates.tasa_variante;
   const products = await db.run(
-    'SELECT * FROM products WHERE bakery_id=? ORDER BY kind, category, name', [bakeryId]);
-  const byId = Object.fromEntries(products.map(p => [p.id, p]));
-  const recipes = await db.run('SELECT * FROM recipes WHERE bakery_id=?', [bakeryId]);
-  const recipeByProduct = Object.fromEntries(recipes.map(r => [r.product_id, r]));
-  const itemsByRecipe = {};
-  for (const r of recipes)
-    itemsByRecipe[r.id] = await db.run('SELECT * FROM recipe_items WHERE recipe_id=?', [r.id]);
+    'SELECT * FROM products WHERE bakery_id=? ORDER BY category, name', [bakeryId]);
   for (const p of products) {
-    p.category = p.category || ''; p.supplier = p.supplier || '';
-    p.pack_qty = p.pack_qty || 0; p.pack_unit = p.pack_unit || '';
-    p.pack_price = p.pack_price || 0;
-    p.loss_pct = Math.min(95, Math.max(0, p.loss_pct || 0));
-    p.gain_pct = Math.max(0, +p.gain_pct || 0);
+    p.category = p.category || '';
+    p.supplier = p.supplier || '';
     p.menu_category = menuCategory(p);
-    // Mapa de compras: precio unitario = precio presentación / cantidad
-    p.unit_cost = (p.pack_qty > 0 && p.pack_price > 0)
-      ? p.pack_price / p.pack_qty : (p.cost || 0);
-    // Factor de rendimiento y precio final utilizable
-    p.factor_rendimiento = 1 - p.loss_pct / 100;
-    p.recipe = null; p.cost_detail = null; p.real_cost = p.unit_cost;
-    p.usable_cost = p.unit_cost;
-  }
-  // Costo recursivo: un pre-elaborado (masa, relleno) puede ser
-  // ingrediente de un producto final y su costo se suma (rollup).
-  const done = new Set(), visiting = new Set();
-  function compute(p) {
-    if (done.has(p.id) || visiting.has(p.id)) return;
-    visiting.add(p.id);
-    const r = recipeByProduct[p.id];
-    if (r && (p.kind === 'producto' || p.kind === 'preelaborado')) {
-      const detailItems = (itemsByRecipe[r.id] || []).map(i => {
-        const ing = byId[i.ingredient_id];
-        if (ing) compute(ing);
-        const unitCost = ing ? ing.usable_cost : 0;
-        return { ingredient_id: i.ingredient_id, name: ing ? ing.name : '(eliminado)',
-                 kind: ing ? ing.kind : '', unit: ing ? ing.unit : '', qty: i.qty,
-                 unit_cost: unitCost, line_cost: i.qty * unitCost,
-                 stock: ing ? ing.stock : 0 };
-      });
-      const ingredientCost = detailItems.reduce((a, i) => a + i.line_cost, 0);
-      const extras = (r.extra_gas || 0) + (r.extra_packaging || 0) +
-                     (r.extra_labor || 0) + (r.extra_other || 0);
-      const yieldUnits = Math.max(0.0001, r.yield_units || 1);
-      const waste = Math.min(95, Math.max(0, r.waste_pct || 0));
-      const sellable = yieldUnits * (1 - waste / 100);
-      const batchCost = ingredientCost + extras;
-      p.recipe = { ...r, items: detailItems };
-      const directUnit = batchCost / sellable;
-      // Costos fijos del mes (agua, gas, luz, salarios, punto de
-      // venta, internet, alquiler…) repartidos por unidad elaborada.
-      const overheadUnit = p.kind === 'producto' ? overhead.per_unit : 0;
-      p.cost_detail = {
-        ingredient_cost_batch: ingredientCost, extras_batch: extras,
-        batch_cost: batchCost, yield_units: yieldUnits, waste_pct: waste,
-        sellable_units: sellable,
-        ingredient_cost_unit: ingredientCost / sellable,
-        extras_cost_unit: extras / sellable,
-        direct_cost_unit: directUnit,
-        overhead_cost_unit: overheadUnit,
-        overhead_monthly: overhead.monthly_total,
-        overhead_units_month: overhead.unidades_mes,
-        cost_per_unit: directUnit + overheadUnit,
-      };
-      p.real_cost = directUnit + overheadUnit;
+    p.price = +p.price || 0;
+    // Datos viejos: vívere con % de ganancia y sin precio guardado
+    // conserva su precio calculado para no desaparecer del menú.
+    if (isSellable(p) && !(p.price > 0) && +p.gain_pct > 0) {
+      const base = (+p.pack_qty > 0 && +p.pack_price > 0)
+        ? p.pack_price / p.pack_qty : (+p.cost || 0);
+      if (base > 0) p.price = Math.round(base * (1 + p.gain_pct / 100) * 100) / 100;
     }
-    p.usable_cost = p.factor_rendimiento > 0
-      ? p.real_cost / p.factor_rendimiento : p.real_cost;
-    visiting.delete(p.id); done.add(p.id);
-  }
-  for (const p of products) compute(p);
-  for (const p of products) {
-    // Elaborado sin receta: costo manual + costos fijos por unidad.
-    if (p.kind === 'producto' && !p.recipe && overhead.per_unit > 0) {
-      p.cost_detail = { ingredient_cost_batch: 0, extras_batch: 0,
-        batch_cost: p.unit_cost, yield_units: 1, waste_pct: 0,
-        sellable_units: 1, ingredient_cost_unit: p.unit_cost,
-        extras_cost_unit: 0, direct_cost_unit: p.unit_cost,
-        overhead_cost_unit: overhead.per_unit,
-        overhead_monthly: overhead.monthly_total,
-        overhead_units_month: overhead.unidades_mes,
-        cost_per_unit: p.unit_cost + overhead.per_unit, manual: true };
-      p.real_cost = p.unit_cost + overhead.per_unit;
-      p.usable_cost = p.factor_rendimiento > 0
-        ? p.real_cost / p.factor_rendimiento : p.real_cost;
-    }
-    p.overhead_cost_unit = p.cost_detail ? p.cost_detail.overhead_cost_unit : 0;
-    p.direct_cost = p.real_cost - p.overhead_cost_unit;
-    // Reventa: % de ganancia sobre el costo => precio automático.
-    p.price_manual = p.price || 0;
-    p.price_defined = (p.price || 0) > 0 || (p.kind === 'vivere' && p.gain_pct > 0 && p.unit_cost > 0);
-    if (p.kind === 'vivere' && p.gain_pct > 0 && p.unit_cost > 0)
-      p.price = p.unit_cost * (1 + p.gain_pct / 100);
-    p.profit = (p.price || 0) - p.real_cost;
-    p.margin_pct = p.price > 0 ? (p.profit / p.price) * 100 : 0;
-    p.loss = (p.kind === 'producto' || p.kind === 'vivere') &&
-             p.price > 0 && p.price <= p.real_cost;
-    p.semaforo = semaforo(p);
-    p.stock_profit = p.profit * Math.max(0, p.stock || 0);
-    p.suggested = {
-      30: p.real_cost > 0 ? p.real_cost / 0.7 : 0,
-      40: p.real_cost > 0 ? p.real_cost / 0.6 : 0,
-      50: p.real_cost > 0 ? p.real_cost / 0.5 : 0,
-    };
-    // Precio de venta al público según margen meta (CMV meta inversa)
-    p.target_margin_pct = overhead.target_margin_pct;
-    p.suggested_meta = p.real_cost > 0 && overhead.target_margin_pct < 100
-      ? p.real_cost / (1 - overhead.target_margin_pct / 100) : 0;
-    p.cmv_pct = p.price > 0 ? (p.real_cost / p.price) * 100 : 0;
-    // Ficha técnica (FT Producto Final): meta CMV, precio sugerido,
-    // utilidad bruta, margen de contribución y semáforo por CMV.
-    p.description = p.recipe ? (p.recipe.description || '') : '';
-    p.target_cmv_pct = p.recipe && p.recipe.target_cmv_pct > 0
-      ? p.recipe.target_cmv_pct : Math.max(0, 100 - overhead.target_margin_pct);
-    p.suggested_meta_cmv = p.real_cost > 0 && p.target_cmv_pct > 0
-      ? p.real_cost / (p.target_cmv_pct / 100) : 0;
-    p.utilidad_bruta = p.profit;
-    p.margen_contribucion_pct = p.margin_pct;
-    p.cmv_actual_pct = p.cmv_pct;
-    p.semaforo_cmv = !(p.price > 0) ? null
-      : p.cmv_pct <= 35 ? 'verde' : p.cmv_pct < 40 ? 'amarillo' : 'rojo';
-    if (p.recipe && p.cost_detail)
-      for (const i of p.recipe.items)
-        i.cmv_pct = p.price > 0
-          ? (i.line_cost / p.cost_detail.sellable_units) / p.price * 100 : 0;
-    p.price_bs_bcv = (p.price || 0) * tasaBcv;
-    p.price_bs_variante = (p.price || 0) * tasaVariante;
-    p.profit_bs_bcv = p.profit * tasaBcv;
-    p.profit_bs_variante = p.profit * tasaVariante;
-    p.cost_bs_bcv = p.real_cost * tasaBcv;
-    // Ganancia por bulto (presentación completa del proveedor)
-    p.profit_bulto = p.pack_qty > 0 ? p.profit * p.pack_qty : 0;
-    p.sale_bulto = p.pack_qty > 0 ? (p.price || 0) * p.pack_qty : 0;
+    if (isInsumo(p)) p.price = 0;
+    p.price_bs = p.price * rates.tasa_bcv;
+    p.low_stock = (+p.min_stock || 0) > 0 && (+p.stock || 0) <= +p.min_stock;
   }
   return products;
 }
 app.get('/api/products', auth, wrap(async (req, res) => {
-  let products = await enrichedProducts(req.bakeryId);
-  const categories = [...new Set(products.map(p => p.category).filter(Boolean))].sort();
-  if (req.query.category)
-    products = products.filter(p => p.category === req.query.category);
-  const menuCats = [...new Set(products
-    .filter(p => p.kind === 'producto' || p.kind === 'vivere')
-    .map(p => p.menu_category))];
-  res.json({ products,
-             sellable: products.filter(p => p.kind === 'producto' || p.kind === 'vivere'),
-             fichas: products.filter(p => p.kind === 'producto' || p.kind === 'preelaborado'),
-             ingredients: products.filter(p => p.kind === 'ingrediente'),
-             categories, category_suggestions: CATEGORIES,
-             menu_categories: MENU_CATEGORIES.filter(c => menuCats.includes(c))
-               .concat(menuCats.filter(c => !MENU_CATEGORIES.includes(c))) });
-}));
-app.get('/api/costs', auth, wrap(async (req, res) => {
-  const bakery = await getBakery(req.bakeryId);
-  let products = await enrichedProducts(req.bakeryId);
-  const categories = [...new Set(products.map(p => p.category).filter(Boolean))].sort();
-  if (req.query.category)
-    products = products.filter(p => p.category === req.query.category);
-  const elaborados = products.filter(p => p.kind === 'producto');
-  const viveres = products.filter(p => p.kind === 'vivere');
-  const sellable = products.filter(p =>
-    (p.kind === 'producto' || p.kind === 'vivere') && p.price > 0);
-  res.json({ products: elaborados, elaborados, viveres,
-             preelaborados: products.filter(p => p.kind === 'preelaborado'),
-             ingredients: products.filter(p => p.kind === 'ingrediente'),
-             categories, category_suggestions: CATEGORIES,
-             menu_categories: MENU_CATEGORIES,
-             overhead: overheadOf(bakery),
-             rates: effectiveRates(bakery),
-             summary: {
-               viveres_stock_profit: viveres.reduce((a, p) => a + p.stock_profit, 0),
-               elaborados_stock_profit: elaborados.reduce((a, p) => a + p.stock_profit, 0),
-               loss_count: products.filter(p => p.loss).length,
-               margen_promedio_final: sellable.length
-                 ? sellable.reduce((a, p) => a + p.margin_pct, 0) / sellable.length : 0,
-               semaforo: {
-                 verde: sellable.filter(p => p.semaforo === 'verde').length,
-                 amarillo: sellable.filter(p => p.semaforo === 'amarillo').length,
-                 rojo: sellable.filter(p => p.semaforo === 'rojo').length,
-               },
-             } });
-}));
-
-// Guardar / borrar la receta de un producto
-app.put('/api/products/:id/recipe', auth, wrap(async (req, res) => {
-  const productId = Number(req.params.id);
-  const prod = await db.run(
-    "SELECT id FROM products WHERE id=? AND bakery_id=? AND kind IN ('producto','preelaborado')",
-    [productId, req.bakeryId]);
-  if (!prod.length) return res.status(404).json({ error: 'Producto no encontrado' });
-  const r = req.body || {};
-  const items = Array.isArray(r.items) ? r.items : [];
-  for (const i of items) {
-    if (Number(i.ingredient_id) === productId)
-      return res.status(400).json({ error: 'Un producto no puede ser su propio ingrediente' });
-    const ing = await db.run(
-      "SELECT id FROM products WHERE id=? AND bakery_id=? AND kind IN ('ingrediente','preelaborado')",
-      [Number(i.ingredient_id), req.bakeryId]);
-    if (!ing.length) return res.status(400).json({ error: 'Ingrediente no válido' });
-  }
-  const old = await db.run('SELECT id FROM recipes WHERE product_id=? AND bakery_id=?',
-    [productId, req.bakeryId]);
-  for (const o of old) {
-    await db.run('DELETE FROM recipe_items WHERE recipe_id=?', [o.id]);
-    await db.run('DELETE FROM recipes WHERE id=?', [o.id]);
-  }
-  const rows = await db.run(
-    `INSERT INTO recipes (bakery_id,product_id,yield_units,waste_pct,
-       extra_gas,extra_packaging,extra_labor,extra_other,description,target_cmv_pct)
-     VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id`,
-    [req.bakeryId, productId, Math.max(0.0001, +r.yield_units || 1),
-     Math.min(95, Math.max(0, +r.waste_pct || 0)),
-     +r.extra_gas || 0, +r.extra_packaging || 0,
-     +r.extra_labor || 0, +r.extra_other || 0,
-     String(r.description || '').slice(0, 4000),
-     Math.min(95, Math.max(0, +r.target_cmv_pct || 0))]);
-  for (const i of items)
-    await db.run('INSERT INTO recipe_items (recipe_id,ingredient_id,qty) VALUES (?,?,?)',
-      [rows[0].id, Number(i.ingredient_id), +i.qty || 0]);
   const products = await enrichedProducts(req.bakeryId);
-  res.json({ ok: true, product: products.find(p => p.id === productId) });
-}));
-app.delete('/api/products/:id/recipe', auth, wrap(async (req, res) => {
-  const old = await db.run('SELECT id FROM recipes WHERE product_id=? AND bakery_id=?',
-    [Number(req.params.id), req.bakeryId]);
-  for (const o of old) {
-    await db.run('DELETE FROM recipe_items WHERE recipe_id=?', [o.id]);
-    await db.run('DELETE FROM recipes WHERE id=?', [o.id]);
-  }
-  res.json({ ok: true });
+  const sellable = products.filter(isSellable);
+  const present = [...new Set(sellable.map(p => p.menu_category))];
+  res.json({
+    products: sellable,
+    menu_categories: MENU_CATEGORIES,
+    categories: MENU_CATEGORIES.filter(c => present.includes(c))
+      .concat(present.filter(c => !MENU_CATEGORIES.includes(c))),
+  });
 }));
 
-// Usar el precio sugerido (margen meta) como precio de venta del elaborado
-app.post('/api/products/:id/use-suggested-price', auth, wrap(async (req, res) => {
-  const id = Number(req.params.id);
-  const products = await enrichedProducts(req.bakeryId);
-  const prod = products.find(x => x.id === id && x.kind === 'producto');
-  if (!prod) return res.status(404).json({ error: 'Producto no encontrado' });
-  if (!prod.recipe || !(prod.suggested_meta > 0))
-    return res.status(400).json({ error: 'Primero agrega la receta para calcular el costo y el precio sugerido' });
-  const price = Math.round((prod.suggested_meta_cmv || prod.suggested_meta) * 100) / 100;
-  await db.run('UPDATE products SET price=? WHERE id=? AND bakery_id=?',
-    [price, id, req.bakeryId]);
-  const updated = (await enrichedProducts(req.bakeryId)).find(x => x.id === id);
-  res.json({ ok: true, price, product: updated });
-}));
-
-const validKind = k => ['producto', 'vivere', 'ingrediente', 'preelaborado'].includes(k) ? k : 'producto';
+const validKind = k => ['producto', 'vivere', 'ingrediente'].includes(k) ? k : 'producto';
 function productFields(p, cur = {}) {
   const pick = (k, dflt) => p[k] === undefined ? (cur[k] ?? dflt) : p[k];
   const kind = validKind(pick('kind', 'producto'));
-  const category = String(pick('category', '') || '').trim() ||
-    (kind === 'vivere' ? 'Víveres' : kind === 'producto' ? 'Panadería' : '');
+  let category = String(pick('category', '') || '').trim();
+  if (kind === 'ingrediente') category = '';
+  else if (!category) category = kind === 'vivere' ? 'Víveres' : 'Panadería';
   return {
-    name: pick('name', ''), kind,
-    unit: pick('unit', 'unidad') || 'unidad',
-    cost: +pick('cost', 0) || 0,
-    // Ingredientes y pre-elaborados NO se venden: sin precio de venta.
-    price: (kind === 'ingrediente' || kind === 'preelaborado') ? 0 : (+pick('price', 0) || 0),
-    stock: +pick('stock', 0) || 0, min_stock: +pick('min_stock', 0) || 0,
+    name: String(pick('name', '') || '').trim(), kind,
+    unit: String(pick('unit', 'unidad') || 'unidad').trim(),
+    price: kind === 'ingrediente' ? 0 : Math.max(0, +pick('price', 0) || 0),
+    stock: +pick('stock', 0) || 0,
+    min_stock: Math.max(0, +pick('min_stock', 0) || 0),
     category,
     supplier: String(pick('supplier', '') || '').trim(),
-    pack_qty: Math.max(0, +pick('pack_qty', 0) || 0),
-    pack_unit: String(pick('pack_unit', '') || '').trim(),
-    pack_price: Math.max(0, +pick('pack_price', 0) || 0),
-    loss_pct: Math.min(95, Math.max(0, +pick('loss_pct', 0) || 0)),
-    gain_pct: kind === 'vivere' ? Math.max(0, +pick('gain_pct', 0) || 0) : 0,
   };
 }
 app.post('/api/products', auth, wrap(async (req, res) => {
   const p = productFields(req.body || {});
   if (!p.name) return res.status(400).json({ error: 'Falta el nombre' });
   const rows = await db.run(
-    `INSERT INTO products (bakery_id,name,kind,unit,cost,price,stock,min_stock,
-       category,supplier,pack_qty,pack_unit,pack_price,loss_pct,gain_pct)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
-    [req.bakeryId, p.name, p.kind, p.unit, p.cost, p.price, p.stock, p.min_stock,
-     p.category, p.supplier, p.pack_qty, p.pack_unit, p.pack_price, p.loss_pct,
-     p.gain_pct]);
+    `INSERT INTO products (bakery_id,name,kind,unit,price,stock,min_stock,category,supplier)
+     VALUES (?,?,?,?,?,?,?,?,?) RETURNING id`,
+    [req.bakeryId, p.name, p.kind, p.unit, p.price, p.stock, p.min_stock,
+     p.category, p.supplier]);
   res.json({ id: rows[0].id });
 }));
 app.put('/api/products/:id', auth, wrap(async (req, res) => {
@@ -634,43 +551,77 @@ app.put('/api/products/:id', auth, wrap(async (req, res) => {
     [Number(req.params.id), req.bakeryId]))[0];
   if (!cur) return res.status(404).json({ error: 'No encontrado' });
   const p = productFields(req.body || {}, cur);
+  if (!p.name) return res.status(400).json({ error: 'Falta el nombre' });
   await db.run(
-    `UPDATE products SET name=?,kind=?,unit=?,cost=?,price=?,stock=?,min_stock=?,
-       category=?,supplier=?,pack_qty=?,pack_unit=?,pack_price=?,loss_pct=?,gain_pct=?
-     WHERE id=? AND bakery_id=?`,
-    [p.name, p.kind, p.unit, p.cost, p.price, p.stock, p.min_stock,
-     p.category, p.supplier, p.pack_qty, p.pack_unit, p.pack_price, p.loss_pct,
-     p.gain_pct,
-     Number(req.params.id), req.bakeryId]);
-  if (p.kind !== 'producto' && p.kind !== 'preelaborado') {
-    const recs = await db.run('SELECT id FROM recipes WHERE product_id=? AND bakery_id=?',
-      [Number(req.params.id), req.bakeryId]);
-    for (const r of recs) {
-      await db.run('DELETE FROM recipe_items WHERE recipe_id=?', [r.id]);
-      await db.run('DELETE FROM recipes WHERE id=?', [r.id]);
-    }
-  }
+    `UPDATE products SET name=?,kind=?,unit=?,price=?,stock=?,min_stock=?,
+       category=?,supplier=? WHERE id=? AND bakery_id=?`,
+    [p.name, p.kind, p.unit, p.price, p.stock, p.min_stock, p.category,
+     p.supplier, Number(req.params.id), req.bakeryId]);
   res.json({ ok: true });
 }));
-
 app.post('/api/products/:id/adjust', auth, wrap(async (req, res) => {
   await db.run('UPDATE products SET stock = stock + ? WHERE id=? AND bakery_id=?',
     [+req.body.delta || 0, Number(req.params.id), req.bakeryId]);
   res.json({ ok: true });
 }));
-
 app.delete('/api/products/:id', auth, wrap(async (req, res) => {
   const id = Number(req.params.id);
   const owned = await db.run('SELECT id FROM products WHERE id=? AND bakery_id=?',
     [id, req.bakeryId]);
   if (!owned.length) return res.status(404).json({ error: 'No encontrado' });
-  const recs = await db.run('SELECT id FROM recipes WHERE product_id=?', [id]);
-  for (const r of recs) {
-    await db.run('DELETE FROM recipe_items WHERE recipe_id=?', [r.id]);
-    await db.run('DELETE FROM recipes WHERE id=?', [r.id]);
-  }
-  await db.run('DELETE FROM recipe_items WHERE ingredient_id=?', [id]);
+  await db.run('DELETE FROM insumo_purchases WHERE product_id=? AND bakery_id=?',
+    [id, req.bakeryId]);
   await db.run('DELETE FROM products WHERE id=? AND bakery_id=?', [id, req.bakeryId]);
+  res.json({ ok: true });
+}));
+
+// Inventario de Insumos: catálogo, existencias y compras.
+app.get('/api/insumos', auth, wrap(async (req, res) => {
+  const products = await enrichedProducts(req.bakeryId);
+  const insumos = products.filter(isInsumo);
+  const purchases = await db.run(
+    `SELECT ip.*, p.name AS insumo_name, p.unit AS insumo_unit
+     FROM insumo_purchases ip JOIN products p ON p.id = ip.product_id
+     WHERE ip.bakery_id=? ORDER BY ip.created DESC, ip.id DESC LIMIT 100`,
+    [req.bakeryId]);
+  res.json({
+    insumos,
+    low_stock: insumos.filter(p => p.low_stock),
+    purchases,
+  });
+}));
+app.post('/api/insumos/:id/entrada', auth, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const insumo = (await db.run(
+    "SELECT * FROM products WHERE id=? AND bakery_id=? AND kind IN ('ingrediente','preelaborado')",
+    [id, req.bakeryId]))[0];
+  if (!insumo) return res.status(404).json({ error: 'Insumo no encontrado' });
+  const qty = +req.body.qty || 0;
+  if (!(qty > 0)) return res.status(400).json({ error: 'Escribe la cantidad que entró' });
+  const supplier = String(req.body.supplier || '').trim();
+  await db.run(
+    `INSERT INTO insumo_purchases (bakery_id,product_id,qty,supplier,cost,date,created)
+     VALUES (?,?,?,?,?,?,?)`,
+    [req.bakeryId, id, qty, supplier, Math.max(0, +req.body.cost || 0),
+     String(req.body.date || now().slice(0, 10)), now()]);
+  await db.run('UPDATE products SET stock = stock + ? WHERE id=? AND bakery_id=?',
+    [qty, id, req.bakeryId]);
+  if (supplier)
+    await db.run('UPDATE products SET supplier=? WHERE id=? AND bakery_id=?',
+      [supplier, id, req.bakeryId]);
+  const updated = (await enrichedProducts(req.bakeryId)).find(p => p.id === id);
+  res.json({ ok: true, insumo: updated });
+}));
+app.delete('/api/insumos/compras/:id', auth, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const compra = (await db.run(
+    'SELECT * FROM insumo_purchases WHERE id=? AND bakery_id=?',
+    [id, req.bakeryId]))[0];
+  if (!compra) return res.status(404).json({ error: 'Compra no encontrada' });
+  await db.run('UPDATE products SET stock = stock - ? WHERE id=? AND bakery_id=?',
+    [compra.qty, compra.product_id, req.bakeryId]);
+  await db.run('DELETE FROM insumo_purchases WHERE id=? AND bakery_id=?',
+    [id, req.bakeryId]);
   res.json({ ok: true });
 }));
 
@@ -702,33 +653,11 @@ app.post('/api/orders', auth, wrap(async (req, res) => {
   res.json({ id: rows[0].id });
 }));
 
-// Al entregar (una sola vez): vívere descuenta su stock por unidad;
-// elaborado descuenta los ingredientes de su receta.
-// Devuelve avisos si el stock no alcanza (igual descuenta: queda
-// negativo y se ve el faltante en Ingredientes).
-async function deductIngredients(order) {
+// Al entregar (una sola vez) se descuenta el stock de cada producto
+// vendido. Si no alcanza, avisa y queda el faltante a la vista.
+async function deductStock(order) {
   const warnings = [];
   const items = await db.run('SELECT * FROM order_items WHERE order_id=?', [order.id]);
-  async function deductProduct(prod, qty, depth = 0) {
-    if (!prod || depth > 5) return;
-    if (prod.kind === 'vivere' || prod.kind === 'ingrediente') {
-      const gross = prod.kind === 'ingrediente' && prod.loss_pct > 0
-        ? qty / (1 - Math.min(95, prod.loss_pct) / 100) : qty;
-      if (prod.stock < gross)
-        warnings.push(`Falta ${prod.name}: hay ${prod.stock} ${prod.unit}, se necesitan ${gross.toFixed(3)}`);
-      await db.run('UPDATE products SET stock = stock - ? WHERE id=?', [gross, prod.id]);
-      prod.stock -= gross;
-      return;
-    }
-    const recipe = (await db.run('SELECT * FROM recipes WHERE product_id=?', [prod.id]))[0];
-    if (!recipe) return;
-    const rItems = await db.run('SELECT * FROM recipe_items WHERE recipe_id=?', [recipe.id]);
-    for (const ri of rItems) {
-      const need = ri.qty / Math.max(0.0001, recipe.yield_units || 1) * qty;
-      const ing = (await db.run('SELECT * FROM products WHERE id=?', [ri.ingredient_id]))[0];
-      if (ing) await deductProduct(ing, need, depth + 1);
-    }
-  }
   for (const item of items) {
     let prod = null;
     if (item.product_id)
@@ -738,7 +667,12 @@ async function deductIngredients(order) {
       prod = (await db.run(
         'SELECT * FROM products WHERE bakery_id=? AND lower(name)=lower(?)',
         [order.bakery_id, item.product_name]))[0];
-    await deductProduct(prod, item.qty);
+    if (!prod || !isSellable(prod)) continue;
+    if (prod.stock < item.qty)
+      warnings.push(`Falta ${prod.name}: hay ${prod.stock}, se necesitan ${item.qty}`);
+    await db.run('UPDATE products SET stock = stock - ? WHERE id=?',
+      [item.qty, prod.id]);
+    prod.stock -= item.qty;
   }
   await db.run('UPDATE orders SET stock_deducted=1 WHERE id=?', [order.id]);
   return warnings;
@@ -759,7 +693,7 @@ app.patch('/api/orders/:id', auth, wrap(async (req, res) => {
   if (status && status !== order.status) {
     await db.run('UPDATE orders SET status=? WHERE id=?', [status, id]);
     if (status === 'entregado' && !order.stock_deducted)
-      warnings = await deductIngredients(order);
+      warnings = await deductStock(order);
   }
   if (payment) await db.run('UPDATE orders SET payment=? WHERE id=?', [payment, id]);
   res.json({ ok: true, warnings });
@@ -904,7 +838,11 @@ app.get('/api/summary', auth, wrap(async (req, res) => {
     production: orders.filter(o => ['pendiente', 'horneando'].includes(o.status))
       .flatMap(o => o.items)
       .reduce((acc, i) => { acc[i.product_name] = (acc[i.product_name] || 0) + i.qty; return acc; }, {}),
-    low_stock: products.filter(p => p.stock <= p.min_stock),
+    low_stock: products.filter(p => isInsumo(p) && p.min_stock > 0 && p.stock <= p.min_stock),
+    low_stock_count: products.filter(p => isInsumo(p) && p.min_stock > 0 && p.stock <= p.min_stock).length,
+    today_sales: orders.filter(o => String(o.created).slice(0, 10) === today)
+      .reduce((s2, o) => s2 + o.total, 0),
+    today_orders_count: orders.filter(o => String(o.created).slice(0, 10) === today).length,
     week_sales: orders.filter(o => new Date(o.created).getTime() > weekAgo)
       .reduce((s, o) => s + o.total, 0),
     pending_count: orders.filter(o => o.status === 'pendiente').length,
@@ -1007,8 +945,10 @@ app.get('/p/:slug/manifest.webmanifest', wrap(async (req, res) => {
     start_url: '/p/' + req.params.slug,
     scope: '/p/' + req.params.slug,
     display: 'standalone',
-    background_color: '#fff8f0',
-    theme_color: '#b3541e',
+    background_color: '#faf7f2',
+    theme_color: '#292524',
+    related_applications: [{ platform: 'webapp',
+      url: '/p/' + req.params.slug + '/manifest.webmanifest' }],
     icons: [
       { src: '/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
       { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
