@@ -301,7 +301,7 @@ app.get('/api/summary', auth, wrap(async (req, res) => {
 
 // ---------- Público: cliente ----------
 app.get('/api/public/:slug', wrap(async (req, res) => {
-  const rows = await db.run('SELECT id,name,slug,whatsapp FROM bakeries WHERE slug=?', [req.params.slug]);
+  const rows = await db.run('SELECT id,name,slug FROM bakeries WHERE slug=?', [req.params.slug]);
   if (!rows.length) return res.status(404).json({ error: 'Panadería no encontrada' });
   const products = await db.run(
     `SELECT id,name,price,unit FROM products
@@ -352,8 +352,36 @@ app.post('/api/public/:slug/order', wrap(async (req, res) => {
   res.json({ ok: true, order_id: orderId, total });
 }));
 
+// Manifiesto por panadería: el icono instalado abre directo el chat
+// de esa panadería (/p/<slug>), no el panel del administrador.
+app.get('/p/:slug/manifest.webmanifest', wrap(async (req, res) => {
+  const rows = await db.run('SELECT name FROM bakeries WHERE slug=?', [req.params.slug]);
+  const name = rows.length ? rows[0].name : 'Panadería';
+  res.type('application/manifest+json').json({
+    name: name + ' — Tu agente personal',
+    short_name: name.slice(0, 24),
+    start_url: '/p/' + req.params.slug,
+    scope: '/p/' + req.params.slug,
+    display: 'standalone',
+    background_color: '#fff8f0',
+    theme_color: '#b3541e',
+    icons: [
+      { src: '/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+      { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+      { src: '/icon-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+    ],
+  });
+}));
+
 // Rutas del frontend
-app.get('/p/:slug', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+const indexHtml = require('fs').readFileSync(
+  path.join(__dirname, 'public', 'index.html'), 'utf8');
+app.get('/p/:slug', (req, res) => {
+  const slug = /^[a-z0-9-]+$/.test(req.params.slug) ? req.params.slug : '';
+  res.type('html').send(slug ? indexHtml.replace(
+    'href="/manifest.webmanifest"',
+    `href="/p/${slug}/manifest.webmanifest"`) : indexHtml);
+});
 app.get('/*splat', (req, res) => {
   if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'No encontrado' });
   res.sendFile(path.join(__dirname, 'public', 'index.html'));

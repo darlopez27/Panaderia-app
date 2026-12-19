@@ -16,6 +16,25 @@ async function api(path, opts = {}) {
 const waIcon = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" style="vertical-align:-3px"><path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5.1-1.3A10 10 0 1 0 12 2zm5.2 14.2c-.2.6-1.3 1.2-1.8 1.2-.5.1-1 .2-3.4-.7-2.9-1.2-4.7-4.1-4.9-4.3-.1-.2-1.1-1.5-1.1-2.9s.7-2 1-2.3c.2-.3.5-.3.7-.3h.5c.2 0 .4 0 .6.5l.9 2.1c.1.2.1.4 0 .6l-.4.6-.4.5c-.1.1-.3.3-.1.6.2.3.8 1.3 1.7 2.1 1.2 1.1 2.2 1.4 2.5 1.6.3.1.5.1.7-.1l1-1.2c.2-.3.4-.2.7-.1l2.1 1c.3.2.5.3.6.4 0 .1 0 .7-.2 1.1z"/></svg>';
 
 // ============ CLIENTE: chat Tu agente personal ============
+// Instalación como icono: el navegador no permite instalar en silencio;
+// se guarda el evento y se ofrece con un botón discreto en el encabezado.
+let deferredInstall = null;
+const isStandalone = () =>
+  matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+function showInstallBtn() {
+  const b = $('#install-btn');
+  if (b && deferredInstall && !isStandalone()) b.hidden = false;
+}
+window.addEventListener('beforeinstallprompt', e => {
+  e.preventDefault();
+  deferredInstall = e;
+  showInstallBtn();
+});
+window.addEventListener('appinstalled', () => {
+  deferredInstall = null;
+  const b = $('#install-btn');
+  if (b) b.hidden = true;
+});
 const slugMatch = location.pathname.match(/^\/p\/([a-z0-9-]+)/);
 if (slugMatch) customerChat(slugMatch[1]); else adminApp();
 
@@ -34,15 +53,21 @@ async function customerChat(slug) {
   app.innerHTML = `
     <header class="top"><div class="in"><div><h1>🍞 ${esc(bakery.name)}</h1>
     <small>Tu agente personal</small></div>
-    ${bakery.whatsapp ? `<a class="btn wa small" href="https://wa.me/${esc(bakery.whatsapp.replace('+', ''))}" target="_blank">${waIcon} WhatsApp</a>` : ''}
+    <button class="btn install small" id="install-btn" hidden>📲 Instalar</button>
     </div></header>
     <div class="wrap">
-      <div class="card"><b>📱 Agregar como icono:</b>
-      <span class="muted">en Android toca ⋮ → «Agregar a pantalla principal».
-      En iPhone toca Compartir → «Agregar a pantalla de inicio». Así entras directo al chat.</span></div>
       <div class="chat" id="chat"></div>
       <div id="controls"></div>
     </div>`;
+  const installBtn = $('#install-btn');
+  installBtn.onclick = async () => {
+    if (!deferredInstall) return;
+    deferredInstall.prompt();
+    await deferredInstall.userChoice.catch(() => {});
+    deferredInstall = null;
+    installBtn.hidden = true;
+  };
+  showInstallBtn();
   const chat = $('#chat'), controls = $('#controls');
   const scroll = () => window.scrollTo(0, document.body.scrollHeight);
   function say(text, who = 'bot') {
@@ -79,7 +104,7 @@ async function customerChat(slug) {
 
   function askProduct() {
     if (!products.length) {
-      say('Todavía no hay productos cargados. Escríbenos por WhatsApp.');
+      say('Todavía no hay productos cargados.');
       return;
     }
     say(order.items.length ? '¿Quieres agregar algo más?' :

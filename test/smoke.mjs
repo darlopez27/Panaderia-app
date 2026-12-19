@@ -91,6 +91,33 @@ try {
     messages: [] }});
   check('precio siempre desde la base de datos', order2.data.total === 5);
 
+  // Vista del cliente: sin WhatsApp, sin caja de instrucciones de icono,
+  // chat directo con botón discreto de instalar
+  const pub2 = await req('/api/public/panaderia-la-espiga');
+  check('API pública no expone WhatsApp', !('whatsapp' in pub2.data.bakery));
+  const pageHtml = await (await fetch(base + '/p/panaderia-la-espiga')).text();
+  check('página del cliente sin WhatsApp ni «Agregar como icono»',
+    !/whatsapp/i.test(pageHtml) && !pageHtml.includes('Agregar como icono'));
+  check('página del cliente usa manifiesto propio de la panadería',
+    pageHtml.includes('/p/panaderia-la-espiga/manifest.webmanifest'));
+  const appJs = await (await fetch(base + '/app.js')).text();
+  const customerCode = appJs.slice(appJs.indexOf('CLIENTE:'), appJs.indexOf('ADMINISTRADOR'));
+  check('código del chat del cliente sin WhatsApp ni wa.me',
+    !/whatsapp|wa\.me/i.test(customerCode));
+  check('código del cliente sin caja «Agregar como icono»',
+    !customerCode.includes('Agregar como icono'));
+  check('chat directo con instalación de un toque (beforeinstallprompt)',
+    customerCode.includes('beforeinstallprompt') && customerCode.includes('install-btn'));
+  const manifest = await (await fetch(
+    base + '/p/panaderia-la-espiga/manifest.webmanifest')).json();
+  check('manifiesto: el icono abre el chat de la panadería',
+    manifest.start_url === '/p/panaderia-la-espiga' &&
+    manifest.icons.some(i => i.sizes === '192x192' && i.type === 'image/png') &&
+    manifest.icons.some(i => i.sizes === '512x512' && i.type === 'image/png'));
+  const icon = await fetch(base + '/icon-192.png');
+  check('icono PNG 192 servido', icon.status === 200 &&
+    (icon.headers.get('content-type') || '').includes('image/png'));
+
   console.log(`\n${passed} pruebas pasaron`);
 } finally {
   server.kill();

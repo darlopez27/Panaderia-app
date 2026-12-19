@@ -17,6 +17,7 @@ h3{font-size:15px;margin-bottom:8px}
 .btn.ghost{background:#fff;color:var(--brand);border:1.5px solid var(--brand)}
 .btn.small{padding:7px 12px;font-size:13px;border-radius:8px}
 .btn.wa{background:var(--green);color:#07351a}
+.btn.install{background:#fff;color:var(--brand);flex:none}
 .btn:disabled{opacity:.5}
 input,select,textarea{width:100%;padding:12px;border:1.5px solid var(--line);border-radius:10px;font-size:15px;margin:5px 0 12px;background:#fff;color:var(--ink)}
 label{font-size:13px;font-weight:600;color:var(--muted)}
