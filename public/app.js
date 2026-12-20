@@ -46,6 +46,7 @@ const ICONS = {
   chat: line('<path d="M12 14h40v30H28L14 56V44h-2z"/>'),
   productos: line('<path d="M10 40q0-16 22-16t22 16q0 8-10 8H20q-10 0-10-8z"/><path d="M22 32l5 7M32 29l5 8M42 32l5 7"/>'),
   insumos: line('<path d="M12 20l20-8 20 8v24l-20 8-20-8z"/><path d="M12 20l20 8 20-8M32 28v24"/>'),
+  calculo: line('<rect x="16" y="8" width="32" height="48" rx="4"/><path d="M23 20h18"/><circle cx="24" cy="32" r="1.6"/><circle cx="32" cy="32" r="1.6"/><circle cx="40" cy="32" r="1.6"/><circle cx="24" cy="41" r="1.6"/><circle cx="32" cy="41" r="1.6"/><circle cx="40" cy="41" r="1.6"/><path d="M23 50h18"/>'),
   gear: line('<circle cx="32" cy="32" r="7"/><path d="M32 8v8M32 48v8M8 32h8M48 32h8M15 15l6 6M43 43l6 6M49 15l-6 6M21 43l-6 6"/>', 20),
 };
 function categoryIcon(cat, size = 46) {
@@ -213,7 +214,7 @@ async function customerChat(slug) {
   document.title = bakery.name;
   setSplashName(bakery.name);
   const order = { items: [], customer_name: '', phone: '', fulfillment: 'retiro',
-    address: '', date: '', time: '', notes: '' };
+    address: '', date: '', time: '', notes: '', payment_method: '' };
   let selectedCat = null;
   let reuseData = false;
   // Dos pantallas separadas: el menú/pedido y el chat. El chat no se
@@ -443,8 +444,14 @@ async function customerChat(slug) {
   function askNotes() {
     say('¿Alguna nota para tu pedido? Puedes dejarlo vacío.');
     askText('Nota (opcional)', v => {
-      order.notes = v; summary();
+      order.notes = v; askPayment();
     }, true, 'text', askTime, order.notes);
+  }
+  function askPayment() {
+    say('¿Cómo vas a pagar?');
+    chips(['Pago móvil', 'Transferencia', 'Pago directo en la panadería']
+      .map(m => [m, () => { order.payment_method = m; summary(); }]),
+      askNotes);
   }
   function validateOrder() {
     if (!order.items.length) return 'Falta elegir al menos un producto.';
@@ -456,6 +463,9 @@ async function customerChat(slug) {
     if (!['mañana', 'tarde', 'noche'].includes(order.date))
       return 'Falta elegir: mañana, tarde o noche.';
     if (!order.time) return 'Falta llenar: Hora.';
+    if (!['Pago móvil', 'Transferencia', 'Pago directo en la panadería']
+      .includes(order.payment_method))
+      return 'Falta elegir: cómo vas a pagar.';
     return '';
   }
   function summary() {
@@ -466,6 +476,7 @@ async function customerChat(slug) {
       (order.phone ? '\nTeléfono: ' + order.phone : '') +
       `\n${order.fulfillment === 'delivery' ? 'Delivery a: ' + order.address : 'Retiro en la panadería'}` +
       `\n${order.date} · Hora: ${order.time}` +
+      (order.payment_method ? '\nPago: ' + order.payment_method : '') +
       (order.notes ? '\nNota: ' + order.notes : '') +
       '\nRevisa que todo esté bien. Si algo está mal, toca Atrás para corregirlo.');
     chips([
@@ -476,7 +487,7 @@ async function customerChat(slug) {
       }],
       ['Cambiar productos', backToMenu],
       ['Cambiar mis datos', () => { reuseData = false; askName(); }],
-    ], askNotes);
+    ], askPayment);
   }
   async function confirm() {
     try {
@@ -517,6 +528,7 @@ async function customerChat(slug) {
             order.items = []; order.customer_name = ''; order.phone = '';
             order.fulfillment = 'retiro'; order.address = '';
             order.date = ''; order.time = ''; order.notes = '';
+            order.payment_method = '';
             backToMenu();
           }],
         ], askAnother);
@@ -602,13 +614,14 @@ async function customerChat(slug) {
 }
 
 // ============ ADMINISTRADOR ============
-// Pestañas: Hoy, Pedidos, Chat, Productos, Inventario de Insumos.
+// Pestañas: Hoy, Pedidos, Chat, Productos, Inventario, Cálculo de costo.
 const TABS = [
   ['hoy', 'Hoy', ICONS.hoy],
   ['pedidos', 'Pedidos', ICONS.pedidos],
   ['chat', 'Chat', ICONS.chat],
   ['productos', 'Productos', ICONS.productos],
-  ['insumos', 'Inventario de<br>Insumos', ICONS.insumos],
+  ['inventario', 'Inventario', ICONS.insumos],
+  ['calculo', 'Cálculo<br>de costo', ICONS.calculo],
 ];
 const STATUS_LABEL = { pendiente: 'Pendiente' };
 async function adminApp() {
@@ -621,7 +634,7 @@ async function adminApp() {
   setSplashName(bakery.name);
   let tab = 'hoy';
   let pendingCount = 0;
-  let lastOrderId = null, lastMsgId = null;
+  let lastOrderId = null, lastMsgId = null, lastLowIds = null;
 
   async function pollAlerts() {
     try {
@@ -638,6 +651,17 @@ async function adminApp() {
         notify('Mensaje nuevo en el chat', '');
         if (tab === 'chat') render();
       }
+      const lowIds = a.low_stock_ids || [];
+      if (lastLowIds !== null) {
+        const nuevos = (a.low_stock || [])
+          .filter(x => !lastLowIds.includes(x.id));
+        if (nuevos.length) {
+          beep(2);
+          notify('Por agotarse', nuevos.map(x => x.name).join(', '));
+          if (tab === 'hoy' || tab === 'inventario') render();
+        }
+      }
+      lastLowIds = lowIds;
       lastOrderId = a.latest_order_id;
       lastMsgId = a.latest_customer_msg_id;
       const badge = $('#tab-badge-pedidos');
@@ -671,7 +695,8 @@ async function adminApp() {
   }
   async function render() {
     const views = { hoy: viewHoy, pedidos: viewPedidos, chat: viewChat,
-      productos: viewProductos, insumos: viewInsumos, ajustes: viewAjustes };
+      productos: viewProductos, inventario: viewInventario,
+      calculo: viewCalculo, ajustes: viewAjustes };
     app.innerHTML = shell('<div class="card muted">Cargando…</div>');
     wireShell();
     try {
@@ -694,7 +719,7 @@ async function adminApp() {
       <div class="grid3">
         <div class="stat"><b>${s.today_orders_count ?? s.today_orders.length}</b><span>Pedidos hoy</span></div>
         <div class="stat"><b>$${Number(s.today_sales || 0).toFixed(0)}</b><span>Ventas de hoy</span></div>
-        <div class="stat"><b>${s.low_stock_count ?? s.low_stock.length}</b><span>Por agotarse</span></div>
+        <div class="stat"><b>${s.pending_count ?? 0}</b><span>Pendientes</span></div>
       </div>
       <div class="card"><h3>Ventas de hoy</h3>
         <div class="big">${money(s.today_sales || 0)}</div>
@@ -707,9 +732,9 @@ async function adminApp() {
             <b>${money(o.total)}</b></div>`).join('')
           : '<div class="muted">No hay pedidos pendientes.</div>'}
       </div>
-      ${s.low_stock.length ? `<div class="card"><h3>Por agotarse</h3>
+      ${s.low_stock.length ? `<div class="card alert-low"><h3>⚠ Por agotarse</h3>
         ${s.low_stock.map(p => `<div class="row"><span>${esc(p.name)}</span>
-          <span class="badge b-low">quedan ${qtyFmt(p.stock)} ${esc(p.unit)}</span></div>`).join('')}
+          <span class="badge b-low">quedan ${qtyFmt(p.stock)} ${esc(p.unit)} (mínimo ${qtyFmt(p.min_stock)})</span></div>`).join('')}
         </div>` : ''}
       <div class="card"><h3>Enlace para tus clientes</h3>
         <div class="link-box">${esc(customerLink())}</div>
@@ -750,7 +775,8 @@ async function adminApp() {
           `${qtyFmt(i.qty)} × ${esc(i.product_name)}`).join(' · ')}</div>
         <div class="muted">${esc(o.date)} ${esc(o.time)} ·
           ${o.fulfillment === 'delivery' ? 'Delivery' + (o.address ? ': ' + esc(o.address) : '') : 'Retiro'}
-          ${o.phone ? ' · ' + esc(o.phone) : ''}${o.notes ? ' · ' + esc(o.notes) : ''}</div>
+          ${o.phone ? ' · ' + esc(o.phone) : ''}${o.notes ? ' · ' + esc(o.notes) : ''}
+          ${o.payment_method ? ' · ' + esc(o.payment_method) : ''}</div>
         <div class="actions">
           <button class="btn ghost small" data-pay="${o.id}">
             ${o.payment === 'pagado' ? 'Marcar por cobrar' : 'Marcar pagado'}</button>
@@ -778,6 +804,11 @@ async function adminApp() {
         </select>
         <label>Dirección (delivery)</label>
         <input id="o-address" value="${esc(o ? o.address : '')}">
+        <label>¿Cómo va a pagar?</label>
+        <select id="o-payment-method">${['Pago móvil', 'Transferencia',
+          'Pago directo en la panadería'].map(m =>
+          `<option ${o && o.payment_method === m ? 'selected' : ''}>${m}</option>`).join('')}
+        </select>
         <label>Productos</label>
         <div id="o-items"></div>
         <button class="btn ghost small" id="o-add-item">Agregar producto</button>
@@ -847,6 +878,7 @@ async function adminApp() {
             date: $('#o-date').value, time: $('#o-time').value,
             fulfillment: $('#o-fulfillment').value,
             address: $('#o-address').value.trim(),
+            payment_method: $('#o-payment-method').value,
             notes: $('#o-notes').value.trim(), items,
           };
           try {
@@ -1016,535 +1048,233 @@ async function adminApp() {
     } };
   }
 
-  async function viewInsumos() {
-    const data = await api('/api/ficha');
-    let sub = 'mapa';
-    const pct = n => (Number(n || 0) * 100).toFixed(1).replace('.', ',') + '%';
-    const html = `<h2>Inventario de Insumos</h2><div id="insumos-box"></div>`;
+  async function viewInventario() {
+    const data = await api('/api/inventario');
+    const html = `<h2>Inventario</h2><div id="inventario-box"></div>`;
     return { html, wire() {
-      const box = $('#insumos-box');
-      const SUBS = [['mapa', 'Mapa de<br>compra'],
-        ['preelaborado', 'Preelaborado'], ['final', 'Producto<br>final'],
-        ['indice', 'Índice de<br>productos'],
-        ['gastos', 'Gastos<br>operativos']];
-      const subtabs = () => `<div class="subtabs subtabs5">${SUBS.map(([k, l]) =>
-        `<button class="subtab ${sub === k ? 'on' : ''}" data-sub="${k}">${l}</button>`).join('')}</div>`;
-
+      const box = $('#inventario-box');
+      const low = data.low_stock || [];
+      const row = p => `
+        <div class="inv-row">
+          <span><b>${esc(p.name)}</b>${p.supplier
+            ? `<span class="muted"> · ${esc(p.supplier)}</span>` : ''}</span>
+          <span>${qtyFmt(p.stock)} ${esc(p.unit)}</span>
+          <span>${qtyFmt(p.min_stock)}</span>
+          <span class="inv-actions">
+            <button class="btn ghost small" data-edit="${p.id}">Editar</button>
+            <button class="btn danger small" data-del="${p.id}">Eliminar</button>
+          </span>
+        </div>`;
+      const section = (key, title, list) => `
+        <div class="card"><h3>${title}</h3>
+          <div class="inv-head"><span>Producto</span>
+            <span>Cantidad en stock</span><span>Mínimo</span><span></span></div>
+          ${list.length ? list.map(row).join('')
+            : '<div class="muted">Todavía no hay nada aquí. Agrégalo tú.</div>'}
+          <button class="btn accent block" data-new="${key}">+ Agregar producto</button>
+          <div id="inv-form-${key}"></div>
+        </div>`;
       function draw() {
-        box.innerHTML = subtabs() + '<div id="sub-body"></div>';
-        box.querySelectorAll('[data-sub]').forEach(b => b.onclick = () => {
-          sub = b.dataset.sub; draw();
+        box.innerHTML =
+          (low.length ? `<div class="card alert-low"><h3>⚠ Por agotarse</h3>
+            ${low.map(p => `<div class="row"><span>${esc(p.name)}</span>
+              <span class="badge b-low">quedan ${qtyFmt(p.stock)} ${esc(p.unit)} (mínimo ${qtyFmt(p.min_stock)})</span></div>`).join('')}
+            </div>` : '') +
+          section('materia', 'Materia prima', data.materia_prima || []) +
+          section('venta', 'Productos de venta', data.productos_venta || []);
+        box.querySelectorAll('[data-new]').forEach(b => b.onclick = () =>
+          showForm(b.dataset.new, null));
+        box.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => {
+          const all = [...(data.materia_prima || []),
+            ...(data.productos_venta || [])];
+          const p = all.find(x => x.id === Number(b.dataset.edit));
+          const key = (data.materia_prima || []).some(x => x.id === p.id)
+            ? 'materia' : 'venta';
+          showForm(key, p);
         });
-        ({ mapa: drawMapa, preelaborado: () => drawFichas('preelaborado'),
-           final: () => drawFichas('final'), indice: drawIndice,
-           gastos: drawGastos })[sub]();
-      }
-
-      // ----- Mapa de compra -----
-      function drawMapa() {
-        const el = $('#sub-body');
-        el.innerHTML = `
-          <button class="btn accent block" id="m-new">Agregar al mapa de compra</button>
-          <div id="m-form"></div>
-          ${data.mapa.length ? data.mapa.map(p => `
-            <div class="card">
-              <div class="row"><span><b>${esc(p.name)}</b>
-                <span class="muted">${esc(p.category || '')}</span></span>
-                <b>${money(p.precio_final)} / ${esc(p.unit)}</b></div>
-              <div class="muted">${p.supplier ? 'Proveedor: ' + esc(p.supplier) + ' · ' : ''}
-                Cantidad: ${qtyFmt(p.pack_qty)} ${esc(p.pack_unit || '')} · Precio de compra: ${money(p.pack_price)}
-                · Precio unitario: ${money(p.precio_unitario)}</div>
-              <div class="muted">Unidad de uso: ${qtyFmt(p.uso_qty)} · Pérdida: ${qtyFmt(p.perdida_qty)}
-                · Limpio: ${qtyFmt(p.limpio)} · % pérdida: ${pct(p.pct_perdida)}
-                · Factor de rendimiento: ${pct(p.factor)}</div>
-              <div class="actions">
-                <button class="btn ghost small" data-edit="${p.id}">Editar</button>
-                <button class="btn danger small" data-del="${p.id}">Eliminar</button>
-              </div>
-            </div>`).join('')
-            : '<div class="card muted">Todavía no hay insumos en el mapa de compra.</div>'}`;
-        $('#m-new').onclick = () => mapaForm(null);
-        el.querySelectorAll('[data-edit]').forEach(b => b.onclick = () =>
-          mapaForm(data.mapa.find(p => p.id === Number(b.dataset.edit))));
-        el.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
-          if (!confirm('¿Eliminar este insumo del mapa de compra?')) return;
+        box.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+          if (!confirm('¿Eliminar este producto del inventario?')) return;
           await api('/api/products/' + b.dataset.del, { method: 'DELETE' });
           render();
         });
       }
-      function mapaForm(p) {
-        const form = $('#m-form');
-        const UNIDADES_COMPRA = [['UND', 'Unidad'], ['KG', 'Kilogramos'],
-          ['LBS', 'Libras'], ['LTS', 'Litros'], ['OZ', 'Onzas']];
-        form.innerHTML = `<div class="card">
-          <h3>${p ? 'Editar insumo' : 'Insumo nuevo'}</h3>
-          <label>Producto</label>
-          <input id="mf-name" value="${esc(p ? p.name : '')}">
-          <label>Proveedor</label>
-          <input id="mf-supplier" value="${esc(p ? p.supplier : '')}">
-          <div class="grid2">
-            <div><label>Cantidad</label>
-              <input id="mf-pack-qty" type="number" min="0" step="any"
-                value="${p && p.pack_qty ? p.pack_qty : ''}"></div>
-            <div><label>Unidad de compra</label>
-              <select id="mf-pack-unit">
-                <option value=""></option>
-                ${UNIDADES_COMPRA.map(([v, l]) =>
-                  `<option value="${v}" ${p && p.pack_unit === v ? 'selected' : ''}>${l} (${v})</option>`).join('')}
-              </select></div>
+      function showForm(key, p) {
+        const esMateria = key === 'materia';
+        const form = $('#inv-form-' + key);
+        form.innerHTML = `<div class="inv-form">
+          <h3>${p ? 'Editar' : 'Agregar'} ${esMateria ? 'materia prima' : 'producto de venta'}</h3>
+          <label>Nombre</label>
+          <input id="iv-name" value="${esc(p ? p.name : '')}"
+            placeholder="${esMateria
+              ? 'Ejemplo: Harina panadera · Levadura · Azúcar'
+              : 'Ejemplo: Refresco 1 litro · Refresco 2 litros · Jamón'}">
+          ${esMateria ? '' : `<label>Categoría</label>
+          <select id="iv-category">${['Víveres', 'Charcutería', 'Bebidas']
+            .map(c => `<option ${p && p.menu_category === c ? 'selected' : ''}>${c}</option>`).join('')}
+          </select>`}
+          <div class="grid3">
+            <div><label>Cantidad en stock</label>
+              <input id="iv-stock" type="number" min="0" step="any"
+                value="${p ? p.stock : ''}"></div>
+            <div><label>Unidad</label>
+              <input id="iv-unit" list="iv-units"
+                value="${esc(p ? p.unit : '')}"
+                placeholder="sacos, caja, bulto…">
+              <datalist id="iv-units">${['sacos', 'caja', 'bulto', 'kg',
+                'gramos', 'litro', 'paquetes', 'unidades', 'cartón', 'bolsa']
+                .map(u => `<option value="${u}">`).join('')}</datalist></div>
+            <div><label>Mínimo</label>
+              <input id="iv-min" type="number" min="0" step="any"
+                value="${p ? p.min_stock : ''}"></div>
           </div>
           <div class="grid2">
-            <div><label>Precio de compra</label>
-              <input id="mf-pack-price" type="number" min="0" step="any"
+            <div><label>Proveedor (opcional)</label>
+              <input id="iv-supplier" value="${esc(p ? p.supplier : '')}"></div>
+            <div><label>Precio de compra $ (opcional)</label>
+              <input id="iv-buy" type="number" min="0" step="any"
                 value="${p && p.pack_price ? p.pack_price : ''}"></div>
-            <div><label>Categoría</label>
-              <select id="mf-category">
-                <option value=""></option>
-                ${data.mapa_categorias.map(c =>
-                  `<option ${p && p.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
-              </select></div>
           </div>
-          <div class="grid2">
-            <div><label>Unidad de uso</label>
-              <input id="mf-uso" type="number" min="0" step="any"
-                value="${p && p.uso_qty ? p.uso_qty : ''}"></div>
-            <div><label>Pérdida</label>
-              <input id="mf-perdida" type="number" min="0" step="any"
-                value="${p && p.perdida_qty ? p.perdida_qty : ''}"></div>
-          </div>
-          <div class="calc-box" id="mf-calc"></div>
+          ${esMateria ? '' : `<label>Precio de venta $ (opcional)</label>
+          <input id="iv-price" type="number" min="0" step="any"
+            value="${p && p.price ? p.price : ''}">`}
           <div class="actions">
-            <button class="btn accent" id="mf-save">Guardar</button>
-            <button class="btn ghost" id="mf-cancel">Cancelar</button>
+            <button class="btn accent" id="iv-save">Guardar</button>
+            <button class="btn ghost" id="iv-cancel">Cancelar</button>
           </div>
-          <div class="err" id="mf-err"></div></div>`;
-        // Cálculo automático al escribir, fórmulas de la ficha:
-        // Precio Unitario = Precio de Compra / Cantidad
-        // Limpio = Unidad de Uso − Pérdida
-        // % Pérdida = Pérdida / Unidad de Uso
-        // Precio Final = Precio Unitario × % Pérdida + Precio Unitario
-        // Factor = 1 − % Pérdida
-        function calcMapa() {
-          const cantidad = Number($('#mf-pack-qty').value) || 0;
-          const precioCompra = Number($('#mf-pack-price').value) || 0;
-          const uso = Number($('#mf-uso').value) || 0;
-          const perdida = Number($('#mf-perdida').value) || 0;
-          const precioUnitario = cantidad > 0 ? precioCompra / cantidad : 0;
-          const limpio = uso - perdida;
-          const pctPerdida = uso > 0 ? perdida / uso : 0;
-          const precioFinal = precioUnitario * pctPerdida + precioUnitario;
-          const factor = 1 - pctPerdida;
-          $('#mf-calc').innerHTML = `
-            <div class="row"><span>Precio unitario</span><b>${money(precioUnitario)}</b></div>
-            <div class="row"><span>Limpio</span><b>${qtyFmt(limpio)}</b></div>
-            <div class="row"><span>% Pérdida</span><b>${pct(pctPerdida)}</b></div>
-            <div class="row"><span>Precio final</span><b>${money(precioFinal)}</b></div>
-            <div class="row"><span>Factor de rendimiento</span><b>${pct(factor)}</b></div>`;
-        }
-        ['mf-pack-qty', 'mf-pack-price', 'mf-uso', 'mf-perdida'].forEach(id =>
-          $('#' + id).addEventListener('input', calcMapa));
-        calcMapa();
+          <div class="err" id="iv-err"></div>
+        </div>`;
         form.scrollIntoView({ behavior: 'smooth' });
-        $('#mf-cancel').onclick = () => { form.innerHTML = ''; };
-        $('#mf-save').onclick = async () => {
+        $('#iv-cancel').onclick = () => { form.innerHTML = ''; };
+        $('#iv-save').onclick = async () => {
           const body = {
-            name: $('#mf-name').value.trim(), kind: 'ingrediente',
-            supplier: $('#mf-supplier').value.trim(),
-            pack_qty: Number($('#mf-pack-qty').value) || 0,
-            pack_unit: $('#mf-pack-unit').value,
-            pack_price: Number($('#mf-pack-price').value) || 0,
-            category: $('#mf-category').value,
-            unit: $('#mf-pack-unit').value,
-            uso_qty: Number($('#mf-uso').value) || 0,
-            perdida_qty: Number($('#mf-perdida').value) || 0,
-            stock: p ? p.stock : 0,
-            min_stock: p ? p.min_stock : 0,
+            name: $('#iv-name').value.trim(),
+            kind: esMateria ? 'ingrediente' : 'vivere',
+            category: esMateria ? (p ? p.category : '')
+              : $('#iv-category').value,
+            stock: Number($('#iv-stock').value) || 0,
+            unit: $('#iv-unit').value.trim() || 'unidad',
+            min_stock: Number($('#iv-min').value) || 0,
+            supplier: $('#iv-supplier').value.trim(),
+            pack_price: Number($('#iv-buy').value) || 0,
+            price: esMateria ? 0 : (Number($('#iv-price').value) || 0),
+            presentation: p ? p.presentation : '',
           };
           try {
             if (p) await api('/api/products/' + p.id, { method: 'PUT', body });
             else await api('/api/products', { method: 'POST', body });
             render();
-          } catch (e) { $('#mf-err').textContent = e.message; }
+          } catch (e) { $('#iv-err').textContent = e.message; }
         };
       }
+      draw();
+    } };
+  }
 
-      // ----- Preelaborado y Producto final -----
-      function fichaResults(f) {
-        const items = f.items.map(i => `
-          <div class="row"><span>${esc(i.nombre)}
-            <span class="muted">${qtyFmt(i.qty)} ${esc(i.unit || '')} ×
-            ${money(i.precio_unitario)}${i.cmv !== undefined
-              ? ' · CMV ' + pct(i.cmv) : ''}</span></span>
-            <span>${money(i.costo)}</span></div>`).join('');
-        let extra = '';
-        if (f.kind === 'final') {
-          const sem = { verde: '🟢 Verde · excelente',
-            amarillo: '🟡 Amarillo · aceptable',
-            rojo: '🔴 Rojo · acción inmediata' }[f.semaforo] || '';
-          extra = `
-            <div class="row"><span>Meta CMV</span><span>${pct(f.meta_cmv_pct / 100)}</span></div>
-            <div class="row"><span>Precio sugerido</span><b>${money(f.precio_sugerido)}</b></div>
-            <div class="row"><span>Precio menú</span><b>${money(f.precio_menu)}</b></div>
-            <div class="row"><span>CMV actual</span><span>${pct(f.cmv_actual)} ${sem}</span></div>
-            <div class="row"><span>Utilidad bruta</span><span>${money(f.utilidad_bruta)}</span></div>
-            <div class="row"><span>Margen de contribución</span><span>${pct(f.margen_contribucion)}</span></div>
-            <div class="row"><span>Gastos operativos</span><span>${pct(f.gastos_operativos_pct)}</span></div>
-            <div class="row"><span>Ganancia después de gastos</span><b>${pct(f.ganancia_neta_pct)}</b></div>
-            ${f.description ? `<div class="muted" style="margin-top:6px">${esc(f.description)}</div>` : ''}`;
-        }
-        return `${items}
-          <div class="row"><span>Sub-Total</span><span>${money(f.subtotal)}</span></div>
-          <div class="row"><span>${f.kind === 'final' ? 'Margen de error' : 'Pérdida'} ${pct(f.perdida_pct / 100)}</span>
-            <span>${money(f.perdida_monto)}</span></div>
-          <div class="row"><span><b>Costo total</b></span><b>${money(f.total)}</b></div>
-          <div class="row"><span>Cantidad producida</span>
-            <span>${qtyFmt(f.cantidad_producida)} ${esc(f.unidad_producida)}</span></div>
-          <div class="row"><span><b>Costo por unidad</b></span>
-            <b>${money(f.costo_unidad)}</b></div>${extra}`;
-      }
-      function drawFichas(kind) {
-        const el = $('#sub-body');
-        const list = kind === 'preelaborado' ? data.preelaborados : data.finales;
-        el.innerHTML = `
-          <button class="btn accent block" id="f-new">
-            ${kind === 'preelaborado' ? 'Nuevo preelaborado' : 'Nuevo producto final'}</button>
-          <div id="f-form"></div>
-          ${list.length ? list.map(f => `
-            <div class="card"><h3>${esc(f.name)}</h3>${fichaResults(f)}
-              <div class="actions">
-                <button class="btn ghost small" data-edit="${f.id}">Editar</button>
-                <button class="btn danger small" data-del="${f.id}">Eliminar</button>
-              </div>
-            </div>`).join('')
-            : '<div class="card muted">Todavía no hay fichas aquí.</div>'}`;
-        $('#f-new').onclick = () => fichaForm(kind, null);
-        el.querySelectorAll('[data-edit]').forEach(b => b.onclick = () =>
-          fichaForm(kind, list.find(f => f.id === Number(b.dataset.edit))));
-        el.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
-          if (!confirm('¿Eliminar esta ficha?')) return;
-          await api('/api/ficha/' + b.dataset.del, { method: 'DELETE' });
+  async function viewCalculo() {
+    const { calculos } = await api('/api/calculos');
+    const html = `<h2>Cálculo de costo</h2><div id="calculo-box"></div>`;
+    return { html, wire() {
+      const box = $('#calculo-box');
+      const calcPrice = (cost, pct) =>
+        Math.round(cost * (1 + pct / 100) * 100) / 100;
+      function draw() {
+        box.innerHTML = `
+          <button class="btn accent block" id="c-new">+ Agregar cálculo</button>
+          <div id="c-form"></div>
+          ${calculos.length ? `
+          <div class="card">
+            <div class="calc-head"><span>Producto</span><span>Costo $</span>
+              <span>% ganancia</span><span>Precio de venta</span><span></span></div>
+            ${calculos.map(c => `
+            <div class="calc-row">
+              <span><b>${esc(c.name)}</b>
+                <span class="muted">${esc(c.category)}</span></span>
+              <span>$${Number(c.cost).toFixed(2)}</span>
+              <span>${qtyFmt(c.gain_pct)}%</span>
+              <span><b class="calc-price">${money(c.price)}</b>
+                <span class="muted">ganancia ${money(c.gain)}</span></span>
+              <span class="inv-actions">
+                <button class="btn ghost small" data-use="${c.id}">Usar como precio</button>
+                <button class="btn ghost small" data-edit="${c.id}">Editar</button>
+                <button class="btn danger small" data-del="${c.id}">Eliminar</button>
+              </span>
+            </div>`).join('')}
+          </div>`
+          : '<div class="card muted">Todavía no hay cálculos. Agrega el primero: el producto, cuánto te cuesta y el porcentaje de ganancia que quieres obtener.</div>'}`;
+        $('#c-new').onclick = () => showForm(null);
+        box.querySelectorAll('[data-edit]').forEach(b => b.onclick = () =>
+          showForm(calculos.find(c => c.id === Number(b.dataset.edit))));
+        box.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+          if (!confirm('¿Eliminar este cálculo?')) return;
+          await api('/api/calculos/' + b.dataset.del, { method: 'DELETE' });
           render();
         });
+        box.querySelectorAll('[data-use]').forEach(b => b.onclick = async () => {
+          const c = calculos.find(x => x.id === Number(b.dataset.use));
+          try {
+            const r = await api('/api/calculos/' + c.id + '/usar-precio',
+              { method: 'POST', body: {} });
+            banner(r.created
+              ? c.name + ' quedó en Productos a ' + money(r.price)
+              : 'Precio de ' + c.name + ' actualizado a ' + money(r.price));
+          } catch (e) { banner(e.message); }
+        });
       }
-      function fichaForm(kind, f) {
-        const form = $('#f-form');
-        const esPre = kind === 'preelaborado';
-        const UNIDADES = ['UND', 'KG', 'LBS', 'LTS', 'OZ'];
-        const sources = [
-          ...data.mapa.map(m => ({ type: 'mapa', id: m.id,
-            label: m.name, precio: m.precio_final, unit: m.pack_unit || m.unit })),
-          ...(!esPre ? data.preelaborados.map(x => ({
-            type: 'preelaborado', id: x.id, label: x.name + ' (preelaborado)',
-            precio: x.costo_unidad, unit: x.unidad_producida })) : []),
-        ];
+      function showForm(c) {
+        const form = $('#c-form');
         form.innerHTML = `<div class="card">
-          <h3>${f ? 'Editar' : 'Nueva'} ${esPre
-            ? 'ficha de preelaborado' : 'ficha de producto final'}</h3>
-          <label>${esPre ? 'Nombre de la sub-receta' : 'Nombre del producto'}</label>
-          <input id="ff-name" value="${esc(f ? f.name : '')}">
-          <label>${esPre ? 'Ingredientes' : 'Materia prima'}</label>
-          <div class="ficha-head"><span>${esPre ? 'Ingredientes' : 'Materia prima'}</span>
-            <span>Precio unitario</span><span>Unidad</span><span>Cantidad</span>
-            <span>Costo de producción</span>${esPre ? '' : '<span>CMV</span>'}</div>
-          <div id="ff-items"></div>
-          <button class="btn ghost small" id="ff-add">Agregar ${esPre ? 'ingrediente' : 'materia prima'}</button>
-          <div class="grid2" style="margin-top:10px">
-            <div><label>${esPre ? 'Pérdida %' : 'Margen de error %'}</label>
-              <input id="ff-perdida" type="number" min="0" step="any"
-                value="${f ? f.perdida_pct : (esPre ? 3 : 5)}"></div>
-            <div><label>Cantidad producida</label>
-              <input id="ff-cantidad" type="number" min="0" step="any"
-                value="${f && f.cantidad_producida ? f.cantidad_producida : ''}"></div>
-          </div>
-          <label>Unidad producida</label>
-          <select id="ff-unidad">
-            ${['UNIDAD', 'KILOS', 'LIBRAS', 'LITROS', 'ONZAS'].map(u =>
-              `<option ${f && String(f.unidad_producida).toUpperCase() === u ? 'selected' : ''}>${u}</option>`).join('')}
+          <h3>${c ? 'Editar cálculo' : 'Cálculo nuevo'}</h3>
+          <label>Producto</label>
+          <input id="cf-name" value="${esc(c ? c.name : '')}"
+            placeholder="Ejemplo: Pan campesino">
+          <label>Categoría</label>
+          <select id="cf-category">${MENU_CATEGORIES.map(cat =>
+            `<option ${c && c.category === cat ? 'selected' : ''}>${cat}</option>`).join('')}
           </select>
-          ${!esPre ? `
           <div class="grid2">
-            <div><label>Meta CMV %</label>
-              <input id="ff-meta" type="number" min="0" step="any"
-                value="${f && f.meta_cmv_pct ? f.meta_cmv_pct : ''}"></div>
-            <div><label>Precio menú $</label>
-              <input id="ff-precio" type="number" min="0" step="any"
-                value="${f && f.precio_menu ? f.precio_menu : ''}"></div>
+            <div><label>Costo $</label>
+              <input id="cf-cost" type="number" min="0" step="any"
+                value="${c ? c.cost : ''}"></div>
+            <div><label>% de ganancia que quieres obtener</label>
+              <input id="cf-pct" type="number" min="0" step="any"
+                value="${c ? c.gain_pct : ''}"></div>
           </div>
-          <label>Categoría del plato</label>
-          <select id="ff-category">
-            <option value=""></option>
-            ${['Entrada', 'Plato Principal', 'Acompañamiento', 'Postres',
-               'Bebidas', 'Cocteles'].map(c =>
-              `<option ${f && f.category === c ? 'selected' : ''}>${c}</option>`).join('')}
-            ${f && f.category && !['Entrada', 'Plato Principal', 'Acompañamiento',
-               'Postres', 'Bebidas', 'Cocteles'].includes(f.category)
-              ? `<option selected>${esc(f.category)}</option>` : ''}
-          </select>
-          <label>Descripción / receta</label>
-          <textarea id="ff-desc" rows="3">${esc(f ? f.description : '')}</textarea>` : `
-          <label>Descripción / sub-receta</label>
-          <textarea id="ff-desc" rows="3">${esc(f ? f.description : '')}</textarea>`}
-          <label>Producto terminado</label>
-          <select id="ff-terminado">
-            <option ${!f || f.terminado !== 'SI' ? 'selected' : ''}>NO</option>
-            <option ${f && f.terminado === 'SI' ? 'selected' : ''}>SI</option>
-          </select>
-          <div class="calc-box" id="ff-calc"></div>
+          <div class="calc-box" id="cf-live"></div>
           <div class="actions">
-            <button class="btn accent" id="ff-save">Guardar ficha</button>
-            <button class="btn ghost" id="ff-cancel">Cancelar</button>
+            <button class="btn accent" id="cf-save">Guardar</button>
+            <button class="btn ghost" id="cf-cancel">Cancelar</button>
           </div>
-          <div class="err" id="ff-err"></div></div>`;
-        const itemsBox = $('#ff-items');
-        function itemRow(item) {
-          const div = document.createElement('div');
-          div.className = 'ficha-row';
-          div.innerHTML = `
-            <select class="fi-source">
-              <option value=""></option>
-              ${sources.map(src =>
-                `<option value="${src.type}:${src.id}" data-precio="${src.precio}"
-                  data-unit="${esc(src.unit || '')}"
-                  ${item && item.source_type === src.type &&
-                    item.source_id === src.id ? 'selected' : ''}>
-                  ${esc(src.label)}</option>`).join('')}</select>
-            <span class="fi-precio muted"></span>
-            <select class="fi-unit">${UNIDADES.map(u =>
-              `<option ${item && item.unit === u ? 'selected' : ''}>${u}</option>`).join('')}</select>
-            <input class="fi-qty" type="number" min="0" step="any"
-              value="${item && item.qty ? item.qty : ''}">
-            <span class="fi-costo"></span>
-            ${esPre ? '' : '<span class="fi-cmv muted"></span>'}
-            <button class="btn danger small fi-del" type="button">Quitar</button>`;
-          div.querySelector('.fi-del').onclick = () => { div.remove(); calcFicha(); };
-          div.querySelectorAll('select,input').forEach(el =>
-            el.addEventListener('input', calcFicha));
-          return div;
-        }
-        // Cálculo automático al escribir, fórmulas de la ficha:
-        // Costo de producción = Precio unitario × Cantidad
-        // Sub-Total = suma; Pérdida/Margen de error = Sub-Total × %
-        // Costo total = Sub-Total + Pérdida; Costo por unidad =
-        // Costo total / Cantidad producida. Producto final además:
-        // Precio sugerido = Costo por unidad / Meta CMV;
-        // CMV actual = Costo por unidad / Precio menú;
-        // Utilidad bruta = Precio menú − Costo por unidad;
-        // Margen de contribución = Utilidad bruta / Precio menú.
-        function calcFicha() {
-          let subtotal = 0;
-          const rows = [...itemsBox.children].map(div => {
-            const sel = $('.fi-source', div);
-            const opt = sel.options[sel.selectedIndex];
-            const precio = opt ? Number(opt.dataset.precio) || 0 : 0;
-            const qty = Number($('.fi-qty', div).value) || 0;
-            const costo = precio * qty;
-            subtotal += costo;
-            $('.fi-precio', div).textContent = precio ? money(precio) : '';
-            $('.fi-costo', div).textContent = money(costo);
-            return { div, costo };
-          });
-          const perdidaPct = Number($('#ff-perdida').value) || 0;
-          const perdida = subtotal * perdidaPct / 100;
-          const total = subtotal + perdida;
-          const cantidad = Number($('#ff-cantidad').value) || 0;
-          const costoUnidad = cantidad > 0 ? total / cantidad : 0;
-          let extra = '';
-          if (!esPre) {
-            const meta = (Number($('#ff-meta').value) || 0) / 100;
-            const precioMenu = Number($('#ff-precio').value) || 0;
-            const sugerido = meta > 0 ? costoUnidad / meta : 0;
-            const cmv = precioMenu > 0 ? costoUnidad / precioMenu : 0;
-            const utilidad = precioMenu - costoUnidad;
-            const margen = precioMenu > 0 ? utilidad / precioMenu : 0;
-            const gastos = data.opex ? data.opex.pct_total : 0;
-            const sem = !precioMenu ? '' : cmv <= 0.35
-              ? 'Verde · excelente' : cmv < 0.40
-              ? 'Amarillo · aceptable' : 'Rojo · acción inmediata';
-            for (const r of rows) {
-              const el = $('.fi-cmv', r.div);
-              if (el) el.textContent = precioMenu > 0 && cantidad > 0
-                ? pct((r.costo / cantidad) / precioMenu) : '';
-            }
-            extra = `
-              <div class="row"><span>Meta CMV</span><b>${pct(meta)}</b></div>
-              <div class="row"><span>Precio sugerido</span><b>${money(sugerido)}</b></div>
-              <div class="row"><span>Precio menú</span><b>${money(precioMenu)}</b></div>
-              <div class="row"><span>CMV actual</span><b>${pct(cmv)} ${sem}</b></div>
-              <div class="row"><span>Utilidad bruta</span><b>${money(utilidad)}</b></div>
-              <div class="row"><span>Margen de contribución</span><b>${pct(margen)}</b></div>
-              <div class="row"><span>Gastos operativos</span><b>${pct(gastos)}</b></div>
-              <div class="row"><span>Ganancia después de gastos</span><b>${pct(margen - gastos)}</b></div>`;
-          }
-          $('#ff-calc').innerHTML = `
-            <div class="row"><span>Sub-Total</span><b>${money(subtotal)}</b></div>
-            <div class="row"><span>${esPre ? 'Pérdida' : 'Margen de error'} ${pct(perdidaPct / 100)}</span>
-              <b>${money(perdida)}</b></div>
-            <div class="row"><span>Costo total</span><b>${money(total)}</b></div>
-            <div class="row"><span>Cantidad producida</span>
-              <b>${qtyFmt(cantidad)} ${esc($('#ff-unidad').value)}</b></div>
-            <div class="row"><span>Costo por unidad</span><b>${money(costoUnidad)}</b></div>
-            ${extra}`;
-        }
-        (f && f.items.length ? f.items : [null])
-          .forEach(i => itemsBox.appendChild(itemRow(i)));
-        $('#ff-add').onclick = () => { itemsBox.appendChild(itemRow(null)); calcFicha(); };
-        ['ff-perdida', 'ff-cantidad', 'ff-unidad', 'ff-meta', 'ff-precio']
-          .forEach(id => { const el = $('#' + id);
-            if (el) el.addEventListener('input', calcFicha); });
-        calcFicha();
+          <div class="err" id="cf-err"></div></div>`;
         form.scrollIntoView({ behavior: 'smooth' });
-        $('#ff-cancel').onclick = () => { form.innerHTML = ''; };
-        $('#ff-save').onclick = async () => {
-          const items = [...itemsBox.children].map(div => {
-            const sel = $('.fi-source', div);
-            if (!sel || !sel.value) return null;
-            const [type, id] = sel.value.split(':');
-            return { source_type: type, source_id: Number(id),
-              qty: Number($('.fi-qty', div).value) || 0,
-              unit: $('.fi-unit', div).value };
-          }).filter(i => i && i.qty > 0);
-          const body = {
-            kind, name: $('#ff-name').value.trim(), items,
-            perdida_pct: Number($('#ff-perdida').value) || 0,
-            cantidad_producida: Number($('#ff-cantidad').value) || 0,
-            unidad_producida: $('#ff-unidad').value,
-            description: $('#ff-desc') ? $('#ff-desc').value : '',
-            terminado: $('#ff-terminado').value,
-          };
-          if (!esPre) {
-            body.meta_cmv_pct = Number($('#ff-meta').value) || 0;
-            body.precio_menu = Number($('#ff-precio').value) || 0;
-            body.category = $('#ff-category').value;
-          }
-          try {
-            if (f) await api('/api/ficha/' + f.id, { method: 'PUT', body });
-            else await api('/api/ficha', { method: 'POST', body });
-            render();
-          } catch (e) { $('#ff-err').textContent = e.message; }
-        };
-      }
-
-      // ----- Índice de productos -----
-      function drawIndice() {
-        const el = $('#sub-body');
-        const idx = data.indice;
-        const fila = (f, tipo) => `
-          <div class="card">
-            <div class="row"><span><b>${esc(f.name)}</b>
-              <span class="muted">${tipo} ${esc(f.category || '')}</span></span>
-              <span>${{ verde: '🟢', amarillo: '🟡', rojo: '🔴' }[f.semaforo] || ''}</span></div>
-            <div class="muted">Meta CMV ${pct((f.meta_cmv_pct || 0) / 100)} ·
-              CMV Actual ${pct(f.cmv_actual || 0)} ·
-              Costo del Plato ${money(f.costo_unidad)} ·
-              Precio Sugerido ${money(f.precio_sugerido || 0)} ·
-              Precio Menú ${money(f.precio_menu || 0)} ·
-              Utilidad Bruta $ ${money(f.utilidad_bruta || 0)} ·
-              M.C % ${pct(f.margen_contribucion || 0)} ·
-              Terminado ${esc(f.terminado || 'NO')}</div>
-          </div>`;
-        el.innerHTML = `
-          <div class="grid2">
-            <div class="stat"><b>${pct(idx.mc_promedio)}</b>
-              <span>M.C Promedio</span></div>
-            <div class="stat"><b>${pct(idx.overall_cmv)}</b>
-              <span>OVERALL CMV</span></div>
-          </div>
-          ${idx.productos.length ? idx.productos.map(f => fila(f, 'Producto Final')).join('')
-            : '<div class="card muted">Todavía no hay productos finales.</div>'}
-          ${idx.preelaborados.length ? '<h3 style="color:#faf7f2;margin:14px 0 4px">Pre-Elaborado</h3>' +
-            idx.preelaborados.map(f => fila(f, 'Pre-Elaborado')).join('') : ''}`;
-      }
-
-      // ----- Gastos operativos -----
-      function drawGastos() {
-        const el = $('#sub-body');
-        const op = data.opex;
-        const mc = data.indice.mc_promedio;
-        el.innerHTML = `
-          <div class="card">
-            <h3>GASTOS OPERATIVOS</h3>
-            <div class="row"><span><b>Total de gastos</b></span>
-              <b id="g-total"></b></div>
-            <label style="display:block;margin-top:8px">Venta neta total</label>
-            <input id="g-venta" type="number" min="0" step="any"
-              value="${op.venta_neta ? op.venta_neta : ''}">
-            <div class="grid2">
-              <div><label>Promedio Semanal</label>
-                <input id="g-semanal" type="number" min="0" step="any"
-                  value="${op.promedio_semanal ? op.promedio_semanal : ''}"></div>
-              <div><label>Promedio Diario</label>
-                <input id="g-diario" type="number" min="0" step="any"
-                  value="${op.promedio_diario ? op.promedio_diario : ''}"></div>
-            </div>
-            <div class="calc-box" id="g-calc"></div>
-          </div>
-          ${op.grupos.map((g, gi) => `
-            <div class="card"><h3>${esc(g.grupo)}</h3>
-              ${g.items.map(i => `
-                <div class="grid2" style="align-items:center">
-                  <label>${esc(i.concepto || '')}</label>
-                  <span style="display:flex;gap:6px;align-items:center">
-                    <input data-opex="${i.id}" data-grupo="${gi}" type="number"
-                      min="0" step="any" value="${i.monto ? i.monto : ''}">
-                    <span class="muted" data-opex-pct="${i.id}"></span></span>
-                </div>`).join('')}
-              <div class="row"><span>Subtotal</span>
-                <b data-grupo-total="${gi}"></b></div>
-            </div>`).join('')}
-          <button class="btn accent block" id="g-save">Guardar gastos operativos</button>
-          <div class="err" id="g-err"></div>`;
-        // Cálculo automático al escribir, fórmulas de la ficha:
-        // % de cada gasto = gasto / Venta Neta Total; subtotales y
-        // total = suma de grupos; Punto de Equilibrio =
-        // Total de Gastos / M.C Promedio; promedios = equilibrio / divisor.
-        function calcGastos() {
-          const venta = Number($('#g-venta').value) || 0;
-          let total = 0;
-          op.grupos.forEach((g, gi) => {
-            let subtotal = 0;
-            g.items.forEach(i => {
-              const input = el.querySelector(`[data-opex="${i.id}"]`);
-              const monto = Number(input.value) || 0;
-              subtotal += monto;
-              const pctEl = el.querySelector(`[data-opex-pct="${i.id}"]`);
-              if (pctEl) pctEl.textContent = pct(venta > 0 ? monto / venta : 0);
-            });
-            total += subtotal;
-            const st = el.querySelector(`[data-grupo-total="${gi}"]`);
-            if (st) st.textContent = money(subtotal) + ' · ' +
-              pct(venta > 0 ? subtotal / venta : 0);
-          });
-          const pctTotal = venta > 0 ? total / venta : 0;
-          $('#g-total').textContent = money(total) + ' · ' + pct(pctTotal);
-          const equilibrio = mc > 0 ? total / mc : 0;
-          const semanal = Number($('#g-semanal').value) || 0;
-          const diario = Number($('#g-diario').value) || 0;
-          $('#g-calc').innerHTML = `
-            <div class="row"><span>Punto de equilibrio</span>
-              <b>${mc > 0 ? money(equilibrio) : '—'}</b></div>
-            <div class="row"><span>Promedio Semanal</span>
-              <b>${semanal > 0 && mc > 0 ? money(equilibrio / semanal) : '—'}</b></div>
-            <div class="row"><span>Promedio Diario</span>
-              <b>${diario > 0 && mc > 0 ? money(equilibrio / diario) : '—'}</b></div>`;
+        function live() {
+          const cost = Number($('#cf-cost').value) || 0;
+          const pct = Number($('#cf-pct').value) || 0;
+          const price = calcPrice(cost, pct);
+          $('#cf-live').innerHTML = `
+            <div class="row"><span>Costo</span><b>${money(cost)}</b></div>
+            <div class="row"><span>Ganancia (${qtyFmt(pct)}%)</span>
+              <b>${money(Math.round((price - cost) * 100) / 100)}</b></div>
+            <div class="row total-row"><span>Precio de venta</span>
+              <b class="calc-price">${money(price)}</b></div>`;
         }
-        el.querySelectorAll('input').forEach(input =>
-          input.addEventListener('input', calcGastos));
-        calcGastos();
-        $('#g-save').onclick = async () => {
+        $('#cf-cost').oninput = live;
+        $('#cf-pct').oninput = live;
+        live();
+        $('#cf-cancel').onclick = () => { form.innerHTML = ''; };
+        $('#cf-save').onclick = async () => {
+          const body = {
+            name: $('#cf-name').value.trim(),
+            category: $('#cf-category').value,
+            cost: Number($('#cf-cost').value) || 0,
+            gain_pct: Number($('#cf-pct').value) || 0,
+          };
           try {
-            await api('/api/opex', { method: 'PUT', body: {
-              venta_neta: Number($('#g-venta').value) || 0,
-              promedio_semanal: Number($('#g-semanal').value) || 0,
-              promedio_diario: Number($('#g-diario').value) || 0,
-              items: [...el.querySelectorAll('[data-opex]')].map(input => ({
-                id: Number(input.dataset.opex),
-                monto: Number(input.value) || 0 })),
-            } });
+            if (c) await api('/api/calculos/' + c.id, { method: 'PUT', body });
+            else await api('/api/calculos', { method: 'POST', body });
             render();
-          } catch (e) { $('#g-err').textContent = e.message; }
+          } catch (e) { $('#cf-err').textContent = e.message; }
         };
       }
-
       draw();
     } };
   }

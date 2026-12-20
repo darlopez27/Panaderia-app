@@ -112,6 +112,12 @@ async function initDb() {
       id ${S}, bakery_id INTEGER NOT NULL, token_hash TEXT NOT NULL,
       expires_at TEXT NOT NULL, used INTEGER DEFAULT 0,
       created TEXT NOT NULL)`,
+    // Cálculo de costo: costo + % de ganancia que el dueño quiere
+    // obtener = precio de venta. Lo carga él, producto por producto.
+    `CREATE TABLE IF NOT EXISTS cost_calcs (
+      id ${S}, bakery_id INTEGER NOT NULL, name TEXT NOT NULL,
+      category TEXT DEFAULT '', cost REAL DEFAULT 0,
+      gain_pct REAL DEFAULT 0, created TEXT NOT NULL)`,
   ];
   for (const t of tables) await db.run(t);
   // Migraciones para bases ya creadas (Render): columnas nuevas.
@@ -154,6 +160,8 @@ async function initDb() {
     // Chat del cliente en página aparte: token propio de la
     // conversación, separado del pedido.
     "ALTER TABLE conversations ADD COLUMN token TEXT DEFAULT ''",
+    // Medio de pago elegido al confirmar el pedido.
+    "ALTER TABLE orders ADD COLUMN payment_method TEXT DEFAULT ''",
   ]) { try { await db.run(alter); } catch {} }
 }
 
@@ -521,6 +529,16 @@ function menuCategory(p) {
 }
 const isSellable = p => p.kind === 'producto' || p.kind === 'vivere';
 const isInsumo = p => p.kind === 'ingrediente' || p.kind === 'preelaborado';
+// Inventario simple, dos secciones: Materia prima (no se vende) y
+// Productos de venta (víveres, charcutería, bebidas). Los elaborados
+// del día (panadería/pastelería) viven en Productos, nunca aquí.
+const isMateriaPrima = p => isInsumo(p);
+const isProductoVenta = p => isSellable(p) &&
+  !['Panadería', 'Pastelería'].includes(menuCategory(p));
+const isInventario = p => isMateriaPrima(p) || isProductoVenta(p);
+const lowStockItems = products => products.filter(p =>
+  isInventario(p) && (+p.min_stock || 0) > 0 &&
+  (+p.stock || 0) <= +p.min_stock);
 async function enrichedProducts(bakeryId) {
   const bakery = await getBakery(bakeryId);
   const rates = effectiveRates(bakery);
@@ -624,27 +642,38 @@ app.delete('/api/products/:id', auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-// Inventario de Insumos: catálogo, existencias y compras.
-app.get('/api/insumos', auth, wrap(async (req, res) => {
-  const products = await enrichedProducts(req.bakeryId);
-  const insumos = products.filter(isInsumo);
+// Inventario simple: Materia prima y Productos de venta, cada uno
+// agregado a mano con cantidad, unidad libre y mínimo. La alerta
+// «Por agotarse» solo existe cuando algo llega a su mínimo.
+async function inventarioData(bakeryId) {
+  const products = await enrichedProducts(bakeryId);
   const purchases = await db.run(
     `SELECT ip.*, p.name AS insumo_name, p.unit AS insumo_unit
      FROM insumo_purchases ip JOIN products p ON p.id = ip.product_id
      WHERE ip.bakery_id=? ORDER BY ip.created DESC, ip.id DESC LIMIT 100`,
-    [req.bakeryId]);
-  res.json({
-    insumos,
-    low_stock: insumos.filter(p => p.low_stock),
+    [bakeryId]);
+  const materia = products.filter(isMateriaPrima);
+  return {
+    materia_prima: materia,
+    productos_venta: products.filter(isProductoVenta),
+    insumos: materia,
+    low_stock: lowStockItems(products),
     purchases,
-  });
+  };
+}
+app.get('/api/inventario', auth, wrap(async (req, res) => {
+  res.json(await inventarioData(req.bakeryId));
+}));
+app.get('/api/insumos', auth, wrap(async (req, res) => {
+  res.json(await inventarioData(req.bakeryId));
 }));
 app.post('/api/insumos/:id/entrada', auth, wrap(async (req, res) => {
   const id = Number(req.params.id);
   const insumo = (await db.run(
-    "SELECT * FROM products WHERE id=? AND bakery_id=? AND kind IN ('ingrediente','preelaborado')",
+    'SELECT * FROM products WHERE id=? AND bakery_id=?', 
     [id, req.bakeryId]))[0];
-  if (!insumo) return res.status(404).json({ error: 'Insumo no encontrado' });
+  if (!insumo || !isInventario(insumo))
+    return res.status(404).json({ error: 'Insumo no encontrado' });
   const qty = +req.body.qty || 0;
   if (!(qty > 0)) return res.status(400).json({ error: 'Escribe la cantidad que entró' });
   const supplier = String(req.body.supplier || '').trim();
@@ -672,6 +701,100 @@ app.delete('/api/insumos/compras/:id', auth, wrap(async (req, res) => {
   await db.run('DELETE FROM insumo_purchases WHERE id=? AND bakery_id=?',
     [id, req.bakeryId]);
   res.json({ ok: true });
+}));
+
+// ---------- Cálculo de costo ----------
+// El dueño pone el producto, cuánto le cuesta y el porcentaje de
+// ganancia que quiere obtener; el precio de venta sale solo:
+// costo × (1 + %/100). Sin cifras precargadas.
+const round2 = n => Math.round(n * 100) / 100;
+function calcFields(b, cur = {}) {
+  const pick = (k, dflt) => b[k] === undefined ? (cur[k] ?? dflt) : b[k];
+  const category = String(pick('category', '') || '').trim();
+  return {
+    name: String(pick('name', '') || '').trim(),
+    category: MENU_CATEGORIES.includes(category) ? category : 'Panadería',
+    cost: Math.max(0, +pick('cost', 0) || 0),
+    gain_pct: Math.max(0, +pick('gain_pct', 0) || 0),
+  };
+}
+async function enrichedCalcs(bakeryId) {
+  const bakery = await getBakery(bakeryId);
+  const rates = effectiveRates(bakery);
+  const rows = await db.run(
+    'SELECT * FROM cost_calcs WHERE bakery_id=? ORDER BY category, name',
+    [bakeryId]);
+  return rows.map(c => {
+    const cost = +c.cost || 0, gainPct = +c.gain_pct || 0;
+    const price = round2(cost * (1 + gainPct / 100));
+    const gain = round2(price - cost);
+    return { ...c, cost, gain_pct: gainPct, price, gain,
+      price_bs: price * rates.tasa_bcv, gain_bs: gain * rates.tasa_bcv,
+      cost_bs: cost * rates.tasa_bcv };
+  });
+}
+app.get('/api/calculos', auth, wrap(async (req, res) => {
+  res.json({ calculos: await enrichedCalcs(req.bakeryId) });
+}));
+app.post('/api/calculos', auth, wrap(async (req, res) => {
+  const c = calcFields(req.body || {});
+  if (!c.name) return res.status(400).json({ error: 'Falta el nombre del producto' });
+  const rows = await db.run(
+    `INSERT INTO cost_calcs (bakery_id,name,category,cost,gain_pct,created)
+     VALUES (?,?,?,?,?,?) RETURNING id`,
+    [req.bakeryId, c.name, c.category, c.cost, c.gain_pct, now()]);
+  const created = (await enrichedCalcs(req.bakeryId))
+    .find(x => x.id === rows[0].id);
+  res.json({ id: rows[0].id, calculo: created });
+}));
+app.put('/api/calculos/:id', auth, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const cur = (await db.run(
+    'SELECT * FROM cost_calcs WHERE id=? AND bakery_id=?',
+    [id, req.bakeryId]))[0];
+  if (!cur) return res.status(404).json({ error: 'No encontrado' });
+  const c = calcFields(req.body || {}, cur);
+  if (!c.name) return res.status(400).json({ error: 'Falta el nombre del producto' });
+  await db.run(
+    `UPDATE cost_calcs SET name=?,category=?,cost=?,gain_pct=?
+     WHERE id=? AND bakery_id=?`,
+    [c.name, c.category, c.cost, c.gain_pct, id, req.bakeryId]);
+  const updated = (await enrichedCalcs(req.bakeryId)).find(x => x.id === id);
+  res.json({ ok: true, calculo: updated });
+}));
+app.delete('/api/calculos/:id', auth, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const owned = await db.run(
+    'SELECT id FROM cost_calcs WHERE id=? AND bakery_id=?',
+    [id, req.bakeryId]);
+  if (!owned.length) return res.status(404).json({ error: 'No encontrado' });
+  await db.run('DELETE FROM cost_calcs WHERE id=? AND bakery_id=?',
+    [id, req.bakeryId]);
+  res.json({ ok: true });
+}));
+// Usar como precio: pone el precio calculado en el producto de
+// Productos con el mismo nombre; si no existe, lo crea ahí.
+app.post('/api/calculos/:id/usar-precio', auth, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const calc = (await enrichedCalcs(req.bakeryId)).find(x => x.id === id);
+  if (!calc) return res.status(404).json({ error: 'No encontrado' });
+  const products = await db.run(
+    'SELECT * FROM products WHERE bakery_id=?', [req.bakeryId]);
+  const match = products.find(p => isSellable(p) &&
+    p.name.trim().toLowerCase() === calc.name.trim().toLowerCase());
+  if (match) {
+    await db.run('UPDATE products SET price=? WHERE id=? AND bakery_id=?',
+      [calc.price, match.id, req.bakeryId]);
+    return res.json({ ok: true, product_id: match.id, created: false,
+      price: calc.price });
+  }
+  const kind = calc.category === 'Víveres' ? 'vivere' : 'producto';
+  const rows = await db.run(
+    `INSERT INTO products (bakery_id,name,kind,unit,price,stock,min_stock,category)
+     VALUES (?,?,?,?,?,?,?,?) RETURNING id`,
+    [req.bakeryId, calc.name, kind, 'unidad', calc.price, 0, 0, calc.category]);
+  res.json({ ok: true, product_id: rows[0].id, created: true,
+    price: calc.price });
 }));
 
 // ---------- Inventario de Insumos: ficha técnica de costeo ----------
@@ -925,7 +1048,11 @@ app.get('/api/orders', auth, wrap(async (req, res) => {
 }));
 
 const TURNOS = ['mañana', 'tarde', 'noche'];
+const PAYMENT_METHODS = ['Pago móvil', 'Transferencia',
+  'Pago directo en la panadería'];
 function orderError(o) {
+  if (!PAYMENT_METHODS.includes(String(o.payment_method || '')))
+    return 'Elige cómo vas a pagar: Pago móvil, Transferencia o Pago directo en la panadería';
   if (!TURNOS.includes(String(o.date || o.turno || '').toLowerCase()))
     return 'Elige mañana, tarde o noche';
   if (o.fulfillment === 'delivery' && !String(o.address || '').trim())
@@ -943,18 +1070,22 @@ app.post('/api/orders', auth, wrap(async (req, res) => {
   o.date = String(o.date || o.turno).toLowerCase();
   const total = o.items.reduce((s, i) => s + i.qty * i.price, 0);
   const rows = await db.run(
-    `INSERT INTO orders (bakery_id,customer_name,phone,fulfillment,address,date,time,notes,total,source,created)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+    `INSERT INTO orders (bakery_id,customer_name,phone,fulfillment,address,date,time,notes,total,source,created,payment_method)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
     [req.bakeryId, o.customer_name, o.phone || '', o.fulfillment || 'retiro',
-     o.address || '', o.date || '', o.time || '', o.notes || '', total, 'manual', now()]);
+     o.address || '', o.date || '', o.time || '', o.notes || '', total, 'manual', now(),
+     o.payment_method]);
   for (const i of o.items)
     await db.run('INSERT INTO order_items (order_id,product_id,product_name,qty,price) VALUES (?,?,?,?,?)',
       [rows[0].id, i.product_id ? Number(i.product_id) : null, i.name, i.qty, i.price]);
-  res.json({ id: rows[0].id });
+  const warnings = await deductStock(
+    { id: rows[0].id, bakery_id: req.bakeryId });
+  res.json({ id: rows[0].id, warnings });
 }));
 
-// Al entregar (una sola vez) se descuenta el stock de cada producto
-// vendido. Si no alcanza, avisa y queda el faltante a la vista.
+// Al confirmar el pedido (una sola vez) se descuenta el stock de
+// cada producto de venta, para que la alerta de mínimo se sincronice
+// sola. Si no alcanza, avisa y queda el faltante a la vista.
 async function deductStock(order) {
   const warnings = [];
   const items = await db.run('SELECT * FROM order_items WHERE order_id=?', [order.id]);
@@ -976,6 +1107,24 @@ async function deductStock(order) {
   }
   await db.run('UPDATE orders SET stock_deducted=1 WHERE id=?', [order.id]);
   return warnings;
+}
+async function restoreStock(order) {
+  if (!order.stock_deducted) return;
+  const items = await db.run('SELECT * FROM order_items WHERE order_id=?', [order.id]);
+  for (const item of items) {
+    let prod = null;
+    if (item.product_id)
+      prod = (await db.run('SELECT * FROM products WHERE id=? AND bakery_id=?',
+        [item.product_id, order.bakery_id]))[0];
+    if (!prod)
+      prod = (await db.run(
+        'SELECT * FROM products WHERE bakery_id=? AND lower(name)=lower(?)',
+        [order.bakery_id, item.product_name]))[0];
+    if (!prod || !isSellable(prod)) continue;
+    await db.run('UPDATE products SET stock = stock + ? WHERE id=?',
+      [item.qty, prod.id]);
+  }
+  await db.run('UPDATE orders SET stock_deducted=0 WHERE id=?', [order.id]);
 }
 
 // El cliente NO recibe mensajes de estado del pedido (en espera,
@@ -1009,26 +1158,33 @@ app.put('/api/orders/:id', auth, wrap(async (req, res) => {
   const items = Array.isArray(o.items) && o.items.length ? o.items : null;
   const total = items ? items.reduce((s, i) => s + (+i.qty || 0) * (+i.price || 0), 0)
                       : order.total;
+  if (o.payment_method !== undefined &&
+      !PAYMENT_METHODS.includes(String(o.payment_method)))
+    return res.status(400).json({ error: 'Medio de pago no válido' });
   await db.run(
     `UPDATE orders SET customer_name=?,phone=?,fulfillment=?,address=?,date=?,time=?,
-       notes=?,total=? WHERE id=?`,
+       notes=?,total=?,payment_method=? WHERE id=?`,
     [o.customer_name ?? order.customer_name, o.phone ?? order.phone,
      o.fulfillment ?? order.fulfillment, o.address ?? order.address,
-     o.date ?? order.date, o.time ?? order.time, o.notes ?? order.notes, total, id]);
+     o.date ?? order.date, o.time ?? order.time, o.notes ?? order.notes, total,
+     o.payment_method ?? order.payment_method ?? '', id]);
   if (items) {
+    await restoreStock(order);
     await db.run('DELETE FROM order_items WHERE order_id=?', [id]);
     for (const i of items)
       await db.run('INSERT INTO order_items (order_id,product_id,product_name,qty,price) VALUES (?,?,?,?,?)',
         [id, i.product_id ? Number(i.product_id) : null, i.name, +i.qty || 0, +i.price || 0]);
+    await deductStock({ id, bakery_id: req.bakeryId });
   }
   res.json({ ok: true, total });
 }));
 
 app.delete('/api/orders/:id', auth, wrap(async (req, res) => {
   const id = Number(req.params.id);
-  const order = (await db.run('SELECT id FROM orders WHERE id=? AND bakery_id=?',
+  const order = (await db.run('SELECT * FROM orders WHERE id=? AND bakery_id=?',
     [id, req.bakeryId]))[0];
   if (!order) return res.status(404).json({ error: 'Pedido no encontrado' });
+  await restoreStock(order);
   await db.run('DELETE FROM order_items WHERE order_id=?', [id]);
   await db.run('UPDATE conversations SET order_id=NULL WHERE order_id=?', [id]);
   await db.run('DELETE FROM orders WHERE id=?', [id]);
@@ -1088,7 +1244,12 @@ app.get('/api/alerts', auth, wrap(async (req, res) => {
      JOIN conversations c ON c.id=m.conversation_id
      WHERE c.bakery_id=? AND m.sender='cliente' ORDER BY m.id DESC LIMIT 1`,
     [req.bakeryId]);
+  const products = await enrichedProducts(req.bakeryId);
+  const low = lowStockItems(products);
   res.json({
+    low_stock_ids: low.map(p => p.id),
+    low_stock: low.map(p => ({ id: p.id, name: p.name,
+      stock: p.stock, unit: p.unit, min_stock: p.min_stock })),
     latest_order_id: lastOrder.length ? lastOrder[0].id : 0,
     latest_order: lastOrder[0] || null,
     pending_count: Number(pending[0].n),
@@ -1130,7 +1291,7 @@ app.delete('/api/conversations/:id', auth, wrap(async (req, res) => {
 app.get('/api/summary', auth, wrap(async (req, res) => {
   const today = new Date().toISOString().slice(0, 10);
   const orders = await ordersWithItems(req.bakeryId);
-  const products = await db.run('SELECT * FROM products WHERE bakery_id=?', [req.bakeryId]);
+  const products = await enrichedProducts(req.bakeryId);
   const weekAgo = Date.now() - 7 * 864e5;
   res.json({
     today_orders: orders.filter(o => String(o.created).slice(0, 10) === today && o.status !== 'entregado'),
@@ -1138,8 +1299,8 @@ app.get('/api/summary', auth, wrap(async (req, res) => {
     production: orders.filter(o => ['pendiente', 'horneando'].includes(o.status))
       .flatMap(o => o.items)
       .reduce((acc, i) => { acc[i.product_name] = (acc[i.product_name] || 0) + i.qty; return acc; }, {}),
-    low_stock: products.filter(p => isInsumo(p) && p.min_stock > 0 && p.stock <= p.min_stock),
-    low_stock_count: products.filter(p => isInsumo(p) && p.min_stock > 0 && p.stock <= p.min_stock).length,
+    low_stock: lowStockItems(products),
+    low_stock_count: lowStockItems(products).length,
     today_sales: orders.filter(o => String(o.created).slice(0, 10) === today)
       .reduce((s2, o) => s2 + o.total, 0),
     today_orders_count: orders.filter(o => String(o.created).slice(0, 10) === today).length,
@@ -1194,15 +1355,17 @@ app.post('/api/public/:slug/order', wrap(async (req, res) => {
   const total = items.reduce((s, i) => s + i.qty * i.price, 0);
   const token = crypto.randomBytes(18).toString('hex');
   const orderRows = await db.run(
-    `INSERT INTO orders (bakery_id,customer_name,phone,fulfillment,address,date,time,notes,total,source,created,token)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+    `INSERT INTO orders (bakery_id,customer_name,phone,fulfillment,address,date,time,notes,total,source,created,token,payment_method)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
     [bakeryId, o.customer_name, o.phone || '', o.fulfillment || 'retiro',
-     o.address || '', o.date || '', o.time || '', o.notes || '', total, 'chat', now(), token]);
+     o.address || '', o.date || '', o.time || '', o.notes || '', total, 'chat', now(), token,
+     o.payment_method]);
   const orderId = orderRows[0].id;
   const itemIds = o.items.map(i => Number(i.product_id));
   for (let k = 0; k < items.length; k++)
     await db.run('INSERT INTO order_items (order_id,product_id,product_name,qty,price) VALUES (?,?,?,?,?)',
       [orderId, itemIds[k], items[k].name, items[k].qty, items[k].price]);
+  const warnings = await deductStock({ id: orderId, bakery_id: bakeryId });
   // Cliente
   const existing = await db.run(
     'SELECT id FROM customers WHERE bakery_id=? AND lower(name)=lower(?)',
@@ -1214,7 +1377,8 @@ app.post('/api/public/:slug/order', wrap(async (req, res) => {
   // vive en su página aparte (ver /api/public/:slug/chat).
   const bk = await getBakery(bakeryId);
   const rate = effectiveRates(bk).tasa_bcv;
-  res.json({ ok: true, order_id: orderId, total, total_bs: total * rate, rate, token });
+  res.json({ ok: true, order_id: orderId, total, total_bs: total * rate, rate, token,
+    payment_method: o.payment_method, warnings });
 }));
 
 // ---------- Público: chat del cliente (página aparte) ----------

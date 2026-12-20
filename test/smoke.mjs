@@ -1,6 +1,6 @@
 // Pruebas de punta a punta: servidor con SQLite temporal.
-// App simple y elegante: Hoy, Pedidos, Chat, Productos,
-// Inventario de Insumos. Sin cálculos de elaboración.
+// App simple y elegante: Hoy, Pedidos, Chat, Productos, Inventario
+// (Materia prima y Productos de venta, alerta solo al mínimo).
 import { spawn } from 'child_process';
 import fs from 'fs';
 import os from 'os';
@@ -115,6 +115,7 @@ try {
     { method: 'POST', body: {
       customer_name: 'María Pérez', phone: '04141234567',
       fulfillment: 'retiro', date: 'mañana', time: '10:00',
+      payment_method: 'Pago móvil',
       items: [{ product_id: prod.data.id, qty: 5 }],
       messages: [{ sender: 'cliente', text: '10 panes franceses' }],
     } });
@@ -122,24 +123,31 @@ try {
     order.status === 200 && order.data.total === 5);
   const deliverySinDatos = await req('/api/public/panaderia-la-espiga/order',
     { method: 'POST', body: { customer_name: 'Ana', fulfillment: 'delivery',
-      date: 'tarde', time: '16:00',
+      date: 'tarde', time: '16:00', payment_method: 'Transferencia',
       items: [{ product_id: prod.data.id, qty: 1 }], messages: [] } });
   check('delivery sin dirección ni celular se rechaza',
     deliverySinDatos.status === 400);
   const fechaVieja = await req('/api/public/panaderia-la-espiga/order',
     { method: 'POST', body: { customer_name: 'Ana', fulfillment: 'retiro',
-      date: '2026-12-20', time: '16:00',
+      date: '2026-12-20', time: '16:00', payment_method: 'Transferencia',
       items: [{ product_id: prod.data.id, qty: 1 }], messages: [] } });
   check('fecha día-mes-año ya no se acepta: mañana/tarde/noche',
     fechaVieja.status === 400);
   const badOrder = await req('/api/public/panaderia-la-espiga/order',
-    { method: 'POST', body: { customer_name: 'X',
+    { method: 'POST', body: { customer_name: 'X', date: 'mañana', time: '10:00',
+      payment_method: 'Pago móvil',
       items: [{ product_id: harina.data.id, qty: 1 }], messages: [] } });
   check('el cliente no puede pedir un insumo', badOrder.status === 400);
   const orders = await req('/api/orders', { cookie: cookieA });
-  check('pedido visible en Pedidos',
+  check('pedido visible en Pedidos con medio de pago',
     orders.data.orders.length === 1 &&
-    orders.data.orders[0].customer_name === 'María Pérez');
+    orders.data.orders[0].customer_name === 'María Pérez' &&
+    orders.data.orders[0].payment_method === 'Pago móvil');
+  const sinPago = await req('/api/public/panaderia-la-espiga/order',
+    { method: 'POST', body: { customer_name: 'Ana', fulfillment: 'retiro',
+      date: 'tarde', time: '16:00',
+      items: [{ product_id: prod.data.id, qty: 1 }] } });
+  check('pedido sin medio de pago se rechaza', sinPago.status === 400);
   const convsTrasPedido = await req('/api/conversations', { cookie: cookieA });
   check('el pedido no se mezcla con el chat (sin conversación del pedido)',
     convsTrasPedido.data.conversations.length === 0);
@@ -175,7 +183,7 @@ try {
   check('cliente no recibe mensajes de estado',
     status.status === 200 && status.data.messages.length === 0);
   const productsAfter = await req('/api/products', { cookie: cookieA });
-  check('al entregar se descuenta el stock del producto (100 − 5 = 95)',
+  check('al confirmar se descuenta el stock, sin doble descuento (100 − 5 = 95)',
     productsAfter.data.products.find(p => p.id === prod.data.id).stock === 95);
   // Respuesta manual sí llega
   await req('/api/conversations/' + convs.data.conversations[0].id + '/reply',
@@ -196,7 +204,49 @@ try {
     summary.data.today_orders_count === 1 && summary.data.today_sales === 5 &&
     summary.data.low_stock_count === 1);
 
-  // Ficha técnica de costeo dentro de Inventario de Insumos
+  // Inventario simple: Materia prima y Productos de venta manuales
+  const ref2 = await req('/api/products', { method: 'POST', cookie: cookieA,
+    body: { name: 'Refresco 2 litros', kind: 'vivere', category: 'Bebidas',
+      price: 1.5, stock: 2, min_stock: 1, unit: 'cajas' } });
+  const ref3 = await req('/api/products', { method: 'POST', cookie: cookieA,
+    body: { name: 'Refresco 3 litros', kind: 'vivere', category: 'Bebidas',
+      price: 2, stock: 5, min_stock: 1, unit: 'caja' } });
+  let inv = await req('/api/inventario', { cookie: cookieA });
+  check('inventario: materia prima separada, sin precio de venta',
+    inv.data.materia_prima.some(p => p.name === 'Harina de trigo panadera') &&
+    inv.data.materia_prima.every(p => p.price === 0));
+  check('inventario: refresco 1/2/3 litros cada uno en su renglón',
+    ['Refresco 1 litro', 'Refresco 2 litros', 'Refresco 3 litros']
+      .every(n => inv.data.productos_venta.some(p => p.name === n)));
+  check('inventario: elaborados del día fuera (pan francés no va)',
+    !inv.data.productos_venta.some(p => p.name === 'Pan francés') &&
+    !inv.data.materia_prima.some(p => p.name === 'Pan francés'));
+  check('alerta ausente sobre el mínimo (refresco 2L: 2 > 1)',
+    !inv.data.low_stock.some(p => p.id === ref2.data.id));
+  const orderRef = await req('/api/public/panaderia-la-espiga/order',
+    { method: 'POST', body: { customer_name: 'María Pérez',
+      fulfillment: 'retiro', date: 'tarde', time: '16:00',
+      payment_method: 'Transferencia',
+      items: [{ product_id: ref2.data.id, qty: 1 }] } });
+  inv = await req('/api/inventario', { cookie: cookieA });
+  check('confirmar pedido descuenta y al llegar al mínimo salta la alerta',
+    orderRef.status === 200 &&
+    inv.data.productos_venta.find(p => p.id === ref2.data.id).stock === 1 &&
+    inv.data.low_stock.some(p => p.id === ref2.data.id));
+  const manual = await req('/api/orders', { method: 'POST', cookie: cookieA,
+    body: { customer_name: 'José Pérez', date: 'noche', time: '19:00',
+      fulfillment: 'retiro', payment_method: 'Pago directo en la panadería',
+      items: [{ product_id: ref3.data.id, name: 'Refresco 3 litros',
+        qty: 1, price: 2 }] } });
+  const ordersPago = await req('/api/orders', { cookie: cookieA });
+  check('pedido manual guarda Pago directo en la panadería y descuenta',
+    manual.status === 200 &&
+    ordersPago.data.orders.some(o =>
+      o.payment_method === 'Pago directo en la panadería') &&
+    (await req('/api/inventario', { cookie: cookieA }))
+      .data.productos_venta.find(p => p.id === ref3.data.id).stock === 4);
+
+  // Datos de ficha técnica guardados se conservan (sin pantalla)
   // Mapa: mantequilla 10 kg por $25, uso 1, pérdida 0.2
   // precio unitario 2.50, % pérdida 20%, precio final 3.00, factor 80%
   const mantequilla = await req('/api/products', { method: 'POST', cookie: cookieA,
@@ -265,18 +315,83 @@ try {
     !(await req('/api/public/panaderia-la-espiga')).data.products
       .some(p => /mantequilla|masa/i.test(p.name)));
 
+  // Cálculo de costo: costo + % de ganancia = precio de venta
+  await req('/api/settings', { method: 'PUT', cookie: cookieA,
+    body: { tasa_bcv: 100 } });
+  const calc = await req('/api/calculos', { method: 'POST', cookie: cookieA,
+    body: { name: 'Pan campesino', category: 'Panadería', cost: 1, gain_pct: 30 } });
+  check('cálculo de costo: $1 + 30% = $1,30 de venta, ganancia $0,30',
+    calc.status === 200 && calc.data.calculo.price === 1.3 &&
+    calc.data.calculo.gain === 0.3);
+  check('cálculo de costo en bolívares a la tasa BCV',
+    calc.data.calculo.price_bs === 130 && calc.data.calculo.gain_bs === 30 &&
+    calc.data.calculo.cost_bs === 100);
+  const calcEdit = await req('/api/calculos/' + calc.data.id,
+    { method: 'PUT', cookie: cookieA, body: { gain_pct: 50 } });
+  check('editar cálculo recalcula el precio ($1 + 50% = $1,50)',
+    calcEdit.status === 200 && calcEdit.data.calculo.price === 1.5 &&
+    calcEdit.data.calculo.name === 'Pan campesino');
+  const usar = await req('/api/calculos/' + calc.data.id + '/usar-precio',
+    { method: 'POST', cookie: cookieA, body: {} });
+  const prodsTrasUsar = await req('/api/products', { cookie: cookieA });
+  check('usar como precio crea el producto en Productos a $1,50',
+    usar.status === 200 && usar.data.created === true &&
+    prodsTrasUsar.data.products.some(p =>
+      p.name === 'Pan campesino' && p.price === 1.5));
+  await req('/api/calculos/' + calc.data.id,
+    { method: 'PUT', cookie: cookieA, body: { gain_pct: 100 } });
+  const usar2 = await req('/api/calculos/' + calc.data.id + '/usar-precio',
+    { method: 'POST', cookie: cookieA, body: {} });
+  const prodsTrasUsar2 = await req('/api/products', { cookie: cookieA });
+  check('usar como precio actualiza el producto que ya existe ($2,00)',
+    usar2.status === 200 && usar2.data.created === false &&
+    prodsTrasUsar2.data.products.filter(p => p.name === 'Pan campesino')
+      .length === 1 &&
+    prodsTrasUsar2.data.products.find(p => p.name === 'Pan campesino')
+      .price === 2);
+  const calcList = await req('/api/calculos', { cookie: cookieA });
+  check('lista de cálculos del negocio',
+    calcList.data.calculos.length === 1 &&
+    calcList.data.calculos[0].category === 'Panadería');
+  const calcDel = await req('/api/calculos/' + calc.data.id,
+    { method: 'DELETE', cookie: cookieA });
+  const calcList2 = await req('/api/calculos', { cookie: cookieA });
+  check('eliminar cálculo',
+    calcDel.status === 200 && calcList2.data.calculos.length === 0);
+  const calcSinNombre = await req('/api/calculos',
+    { method: 'POST', cookie: cookieA, body: { cost: 1, gain_pct: 30 } });
+  check('cálculo sin nombre se rechaza', calcSinNombre.status === 400);
+  await req('/api/settings', { method: 'PUT', cookie: cookieA,
+    body: { tasa_bcv: 0 } });
+
   // Interfaz: pestañas exactas
   const appJs = await (await fetch(base + '/app.js')).text();
   const tabsBlock = appJs.slice(appJs.indexOf('const TABS'),
     appJs.indexOf('const STATUS_LABEL'));
-  check('pestañas exactas: Hoy, Pedidos, Chat, Productos, Inventario de Insumos',
-    ['Hoy', 'Pedidos', 'Chat', 'Productos', 'Inventario de']
+  check('pestañas exactas: Hoy, Pedidos, Chat, Productos, Inventario, Cálculo de costo',
+    ['Hoy', 'Pedidos', 'Chat', 'Productos', 'Inventario', 'Cálculo']
       .every(t => tabsBlock.includes(t)) &&
-    !/Clientes|Costos|Fichas|Ingredientes|Ajustes/.test(tabsBlock));
-  check('sub-pestañas de la ficha técnica en Inventario de Insumos',
-    ['Mapa de', 'Preelaborado', 'Producto', 'Índice de',
-     'Gastos'].every(t => appJs.includes(t)) &&
-    !appJs.includes('Existencias /') && !appJs.includes('Reabastecimiento'));
+    tabsBlock.includes('de costo') &&
+    !/Clientes|Fichas|Ingredientes|Ajustes|Insumos/.test(tabsBlock));
+  check('cálculo de costo en pantalla: costo, % ganancia, precio y usar como precio',
+    appJs.includes('Cálculo de costo') &&
+    appJs.includes('% de ganancia que quieres obtener') &&
+    appJs.includes('Precio de venta') &&
+    appJs.includes('Usar como precio') &&
+    appJs.includes('+ Agregar cálculo') &&
+    appJs.includes("$('#cf-cost').oninput = live"));
+  check('inventario simple: dos secciones, sin ficha técnica en pantalla',
+    appJs.includes('Materia prima') && appJs.includes('Productos de venta') &&
+    appJs.includes('+ Agregar producto') &&
+    appJs.includes('Cantidad en stock') && appJs.includes('Mínimo') &&
+    !/Mapa de|Preelaborado|Índice de|Gastos operativos|ficha/i.test(appJs));
+  check('alerta Por agotarse solo cuando hay algo en el mínimo',
+    appJs.includes('low.length ?') && appJs.includes('s.low_stock.length ?') &&
+    appJs.includes('⚠ Por agotarse'));
+  check('medios de pago exactos en cliente y administrador',
+    ['Pago móvil', 'Transferencia', 'Pago directo en la panadería']
+      .every(m => appJs.includes(m)) &&
+    appJs.includes('¿Cómo vas a pagar?'));
   check('presentación libre y turno mañana/tarde/noche en la interfaz',
     appJs.includes('Presentación / cómo se vende') &&
     appJs.includes('Combo 6 panes') &&
@@ -347,16 +462,10 @@ try {
     appJs.includes('msg-cliente') && appJs.includes('msg-panaderia') &&
     cssText.includes('.msg-cliente{background:#dcf8c6') &&
     cssText.includes('.msg-panaderia{background:#ffffff'));
-  check('mapa: sin valores inventados, unidades de la ficha y cálculo en vivo',
+  check('inventario: sin valores inventados, unidad libre sacos/caja/bulto',
     !appJs.includes('placeholder="25"') && !appJs.includes('placeholder="10"') &&
-    ['Unidad', 'Kilogramos', 'Libras', 'Litros', 'Onzas']
-      .every(u => appJs.includes(u)) &&
-    appJs.includes('calcMapa') && appJs.includes("addEventListener('input', calcMapa)") &&
-    appJs.includes('Precio Final = Precio Unitario'));
-  check('ficha y gastos: cálculo automático al escribir',
-    appJs.includes('calcFicha') && appJs.includes('calcGastos') &&
-    appJs.includes('Punto de equilibrio') &&
-    appJs.includes('Costo de producción = Precio unitario'));
+    ['sacos', 'caja', 'bulto'].every(u => appJs.includes(u)) &&
+    appJs.includes('Refresco 2 litros'));
   check('fondo pizarra con iconos variados',
     cssText.includes("width='380'") || cssText.includes('width%3D%27380%27'));
 
@@ -402,6 +511,11 @@ try {
   check('aislamiento: B no ve datos de A',
     ordersB.data.orders.length === 0 && productsB.data.products.length === 0 &&
     insumosB.data.insumos.length === 0 && convsB.data.conversations.length === 0);
+  const invB = await req('/api/inventario', { cookie: cookieB });
+  check('aislamiento: B no ve el inventario de A',
+    invB.data.materia_prima.length === 0 &&
+    invB.data.productos_venta.length === 0 &&
+    invB.data.low_stock.length === 0);
   const entradaB = await req(`/api/insumos/${harina.data.id}/entrada`,
     { method: 'POST', cookie: cookieB, body: { qty: 10 } });
   check('aislamiento: B no puede meter entrada en insumo de A',
@@ -417,6 +531,19 @@ try {
     { method: 'PUT', cookie: cookieB,
       body: { kind: 'final', name: 'Robado', items: [] } });
   check('aislamiento: B no puede editar ficha de A', editFichaB.status === 404);
+  const calcA = await req('/api/calculos', { method: 'POST', cookie: cookieA,
+    body: { name: 'Torta de chocolate', category: 'Pastelería', cost: 8, gain_pct: 40 } });
+  const calcsB = await req('/api/calculos', { cookie: cookieB });
+  const editCalcB = await req('/api/calculos/' + calcA.data.id,
+    { method: 'PUT', cookie: cookieB, body: { cost: 1 } });
+  const usarCalcB = await req('/api/calculos/' + calcA.data.id + '/usar-precio',
+    { method: 'POST', cookie: cookieB, body: {} });
+  const delCalcB = await req('/api/calculos/' + calcA.data.id,
+    { method: 'DELETE', cookie: cookieB });
+  check('aislamiento: B no ve ni toca los cálculos de A',
+    calcA.data.calculo.price === 11.2 &&
+    calcsB.data.calculos.length === 0 && editCalcB.status === 404 &&
+    usarCalcB.status === 404 && delCalcB.status === 404);
   const noAuth = await req('/api/orders');
   check('sin sesión no se puede entrar', noAuth.status === 401);
 

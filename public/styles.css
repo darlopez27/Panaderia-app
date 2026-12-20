@@ -107,12 +107,13 @@ a{color:var(--accent)}
   cursor:pointer;color:var(--ink);font-family:inherit}
 .subtab.on{background:var(--accent);color:#fff;border-color:var(--accent)}
 
-/* Pestañas de abajo: Hoy, Pedidos, Chat, Productos, Inventario de Insumos */
+/* Pestañas de abajo: Hoy, Pedidos, Chat, Productos, Inventario,
+   Cálculo de costo */
 nav.tabs{position:fixed;bottom:0;left:0;right:0;background:#292524;
   border-top:1px solid #44403c;display:flex;z-index:10;
   padding-bottom:env(safe-area-inset-bottom)}
-nav.tabs button{flex:1;background:none;border:none;padding:8px 2px 10px;
-  font-size:11px;color:#a8a29e;cursor:pointer;font-family:inherit;
+nav.tabs button{flex:1;background:none;border:none;padding:8px 1px 10px;
+  font-size:10.5px;color:#a8a29e;cursor:pointer;font-family:inherit;
   position:relative;line-height:1.25}
 nav.tabs button .ic{display:block;margin-bottom:2px}
 nav.tabs button.on{color:#fbbf24;font-weight:700}
@@ -172,3 +173,27 @@ textarea{resize:vertical}
   margin-bottom:10px;color:var(--ink)}
 .chat-card .chat{min-height:220px}
 #open-chat{margin-top:14px}
+
+/* Inventario simple: Materia prima y Productos de venta.
+   La alerta solo aparece cuando algo llega a su mínimo. */
+.alert-low{border:2px solid var(--bad);background:#fef2f2}
+.alert-low h3{color:var(--bad)}
+.inv-head,.inv-row{display:grid;grid-template-columns:1.5fr 1fr .6fr auto;
+  gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);
+  font-size:13px}
+.inv-head{font-weight:700;color:var(--muted);font-size:11px}
+.inv-row:last-of-type{border-bottom:none}
+.inv-actions{display:flex;gap:6px}
+.inv-form{border-top:1px solid var(--line);margin-top:12px;padding-top:12px}
+@media(max-width:560px){.inv-head{display:none}
+  .inv-row{grid-template-columns:1fr auto}}
+
+/* Cálculo de costo: costo + % de ganancia = precio de venta */
+.calc-head,.calc-row{display:grid;grid-template-columns:1.3fr .7fr .8fr 1.2fr auto;
+  gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);
+  font-size:13px}
+.calc-head{font-weight:700;color:var(--muted);font-size:11px}
+.calc-row:last-of-type{border-bottom:none}
+.calc-price{color:var(--accent);font-size:15px}
+@media(max-width:560px){.calc-head{display:none}
+  .calc-row{grid-template-columns:1fr auto}}

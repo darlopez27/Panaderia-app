@@ -8,8 +8,9 @@ panaderías: cada una crea su cuenta y sus datos quedan separados.
 
 **Administrador** (el dueño, con su cuenta). Pestañas de abajo:
 
-- **Hoy:** pedidos y ventas del día, próximas entregas, insumos por
-  agotarse y el enlace para clientes.
+- **Hoy:** pedidos y ventas del día, pendientes, próximas entregas y
+  el enlace para clientes. La alerta «Por agotarse» solo aparece
+  cuando algo llega a su mínimo.
 - **Pedidos:** pedidos recibidos y manuales, solo **Pendiente** como
   control de entrega, pago, editar y eliminar.
 - **Chat:** conversaciones con los clientes; responde como la panadería.
@@ -17,13 +18,22 @@ panaderías: cada una crea su cuenta y sus datos quedan separados.
   Charcutería, Bebidas y Víveres — con presentación libre escrita por
   el dueño (Combo 6 panes, 1 litro, 5 galletas…), precio en $ y Bs
   (tasa BCV oficial automática, con la fecha de hoy) y stock.
-- **Inventario de Insumos:** la ficha técnica de costeo completa, en
-  orden: *Mapa de compra* (proveedor, cantidad, precio de compra,
-  precio unitario, pérdida, precio final y factor de rendimiento),
-  *Preelaborado* (sub-recetas), *Producto final* (costo, meta CMV,
-  precio sugerido, utilidad, margen y semáforo), *Índice de
-  productos* y *Gastos operativos*. Los insumos no se venden ni salen
-  en el menú del cliente.
+- **Inventario:** simple, en dos secciones que el dueño agrega a
+  mano con **+ Agregar producto**: *Materia prima* (harina, levadura,
+  azúcar…; no se vende ni sale en el menú) y *Productos de venta*
+  (víveres, charcutería, refrescos y bebidas; cada presentación en
+  su renglón, por ejemplo Refresco 1 litro, 2 litros y 3 litros).
+  Cada renglón lleva cantidad en stock con unidad libre (10 sacos,
+  1 caja, 1 bulto), mínimo, proveedor y precio de compra opcionales.
+  Los elaborados del día (pan francés, campesino, canilla, dulces)
+  no van en Inventario: están en Productos. Al confirmar un pedido
+  se descuenta el stock del producto de venta y, si llega al mínimo,
+  salta la alerta «Por agotarse» en Hoy e Inventario.
+- **Cálculo de costo:** el dueño agrega cada producto con su costo
+  en $ y el porcentaje de ganancia que quiere obtener; el precio de
+  venta sale solo (costo × (1 + %/100)) en $ y Bs, con la ganancia.
+  Ejemplo: pan campesino costo $1, ganancia 30%, venta $1,30. Con
+  **Usar como precio** ese precio queda puesto en Productos.
 
 Los pedidos se piden para **mañana, tarde o noche** con su hora; el
 delivery pide dirección y número celular. El cliente puede tocar
@@ -33,12 +43,9 @@ con los mismos datos. En el chat, los mensajes del cliente y de la
 panadería tienen colores distintos. El fondo es oscuro estilo
 pizarra con iconos variados de panadería y tarjetas claras.
 
-En Inventario de Insumos los campos arrancan vacíos, como la
-plantilla, y los cálculos se mueven al escribir: precio unitario,
-limpio, % pérdida, precio final y factor en el mapa de compra;
-costo de producción, subtotal, pérdida/margen de error, costo por
-unidad, precio sugerido y CMV en las fichas; subtotales, %,
-total y punto de equilibrio en gastos operativos.
+Al confirmar, el cliente elige cómo va a pagar: **Pago móvil**,
+**Transferencia** o **Pago directo en la panadería**, y el
+administrador lo ve en Pedidos.
 
 El engranaje de arriba abre los ajustes: nombre, WhatsApp, tasa BCV
 manual (0 = automática), enlace de clientes y cerrar sesión. En la
