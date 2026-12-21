@@ -1536,7 +1536,7 @@ app.patch('/api/orders/:id', auth, wrap(async (req, res) => {
   res.json({ ok: true, warnings });
 }));
 
-// Marcar pedido como leído: SOLO al marcarlo se le avisa al
+// Marcar pedido como RECIBIDO: SOLO al marcarlo se le avisa al
 // comprador (mensaje automático en su chat interno y push si activó
 // avisos en su teléfono). Si ya estaba leído, no se duplica el aviso.
 app.post('/api/orders/:id/read', auth, wrap(async (req, res) => {
@@ -1564,7 +1564,7 @@ app.post('/api/orders/:id/read', auth, wrap(async (req, res) => {
   const resumen = items.map(i => i.qty + ' × ' + i.product_name).join(', ');
   const bk = await getBakery(req.bakeryId);
   const bakeryName = bk ? bk.name : 'La panadería';
-  const text = 'Tu pedido fue leído por ' + bakeryName + '.' +
+  const text = 'Tu pedido fue recibido por ' + bakeryName + '.' +
     (resumen ? ' (' + resumen + ' · $' + Number(order.total).toFixed(2) + ')' : '');
   // Conversación del comprador: la enlazada al pedido; si es un
   // pedido viejo sin enlace, la conversación con su mismo nombre.
@@ -1593,7 +1593,7 @@ app.post('/api/orders/:id/read', auth, wrap(async (req, res) => {
     title: bakeryName,
     body: text.slice(0, 180),
     url: bk && bk.slug ? '/p/' + bk.slug : '/',
-    tag: 'pedido-leido-' + id,
+    tag: 'pedido-recibido-' + id,
   });
   res.json({ ok: true, read_at: readAt, notified: true });
 }));
@@ -1722,8 +1722,17 @@ app.post('/api/conversations/:id/reply', auth, wrap(async (req, res) => {
   const conv = await db.run('SELECT id FROM conversations WHERE id=? AND bakery_id=?',
     [Number(req.params.id), req.bakeryId]);
   if (!conv.length) return res.status(404).json({ error: 'Conversación no encontrada' });
+  const text = String(req.body.text || '').trim().slice(0, 500);
+  if (!text) return res.status(400).json({ error: 'Escribe un mensaje' });
   await db.run('INSERT INTO messages (conversation_id,sender,text,created) VALUES (?,?,?,?)',
-    [Number(req.params.id), 'panaderia', String(req.body.text || ''), now()]);
+    [Number(req.params.id), 'panaderia', text, now()]);
+  const bk = await getBakery(req.bakeryId);
+  notifyCustomerPush(Number(req.params.id), {
+    title: bk ? bk.name : 'Panadería',
+    body: text.slice(0, 180),
+    url: bk && bk.slug ? '/p/' + bk.slug : '/',
+    tag: 'chat-' + req.params.id,
+  });
   res.json({ ok: true });
 }));
 
@@ -1825,7 +1834,7 @@ app.post('/api/public/:slug/order', wrap(async (req, res) => {
       [bakeryId, o.customer_name, o.phone || '', o.address || '', now()]);
   // Conversación del comprador enlazada al pedido (sin mensajes
   // todavía): sirve para avisarle SOLO cuando la panadería marque
-  // la orden como leída. Al llegar el pedido no se le avisa nada.
+  // la orden como recibida. Al llegar el pedido no se le avisa nada.
   let conv = await chatConversation(bakeryId, o.chat_token);
   if (!conv) {
     const chatToken = crypto.randomBytes(18).toString('hex');
@@ -1932,9 +1941,14 @@ app.get('/p/:slug/manifest.webmanifest', wrap(async (req, res) => {
   res.type('application/manifest+json').json({
     name,
     short_name: name.slice(0, 24),
+    id: '/p/' + req.params.slug,
     start_url: '/p/' + req.params.slug,
     scope: '/p/' + req.params.slug,
     display: 'standalone',
+    display_override: ['standalone', 'minimal-ui'],
+    lang: 'es',
+    dir: 'ltr',
+    prefer_related_applications: false,
     background_color: '#1c1917',
     theme_color: '#1c1917',
     related_applications: [{ platform: 'webapp',
@@ -1950,12 +1964,20 @@ app.get('/p/:slug/manifest.webmanifest', wrap(async (req, res) => {
 // Rutas del frontend
 const indexHtml = require('fs').readFileSync(
   path.join(__dirname, 'public', 'index.html'), 'utf8');
-app.get('/p/:slug', (req, res) => {
+app.get('/p/:slug', wrap(async (req, res) => {
   const slug = /^[a-z0-9-]+$/.test(req.params.slug) ? req.params.slug : '';
-  res.type('html').send(slug ? indexHtml.replace(
-    'href="/manifest.webmanifest"',
-    `href="/p/${slug}/manifest.webmanifest"`) : indexHtml);
-});
+  if (!slug) return res.type('html').send(indexHtml);
+  const rows = await db.run('SELECT name FROM bakeries WHERE slug=?', [slug]);
+  const name = rows.length ? rows[0].name : 'Panadería';
+  const safe = name.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  res.type('html').send(indexHtml
+    .replace('href="/manifest.webmanifest"',
+      `href="/p/${slug}/manifest.webmanifest"`)
+    .replace('<title>Panadería</title>', `<title>${safe}</title>`)
+    .replace('name="apple-mobile-web-app-title" content="Panadería"',
+      `name="apple-mobile-web-app-title" content="${safe}"`));
+}));
 app.get('/*splat', (req, res) => {
   if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'No encontrado' });
   res.sendFile(path.join(__dirname, 'public', 'index.html'));

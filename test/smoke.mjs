@@ -444,6 +444,42 @@ try {
   check('manifiesto sin panel marrón: fondo y tema pizarra oscura',
     manifest.background_color === '#1c1917' &&
     manifest.theme_color === '#1c1917');
+  check('instalación: manifiesto completo para icono (id, standalone, iconos)',
+    manifest.id === '/p/panaderia-la-espiga' &&
+    manifest.scope === '/p/panaderia-la-espiga' &&
+    manifest.display === 'standalone' &&
+    manifest.prefer_related_applications === false &&
+    manifest.icons.some(i => i.sizes === '192x192') &&
+    manifest.icons.some(i => i.sizes === '512x512' && i.purpose === 'any') &&
+    manifest.icons.some(i => i.sizes === '512x512' && i.purpose === 'maskable'));
+  const rootManifest = await (await fetch(base + '/manifest.webmanifest')).json();
+  check('instalación: manifiesto raíz del administrador completo',
+    rootManifest.id === '/' && rootManifest.start_url === '/' &&
+    rootManifest.display === 'standalone' &&
+    rootManifest.icons.length >= 3);
+  const customerHtml = await (await fetch(base + '/p/panaderia-la-espiga')).text();
+  check('instalación: enlace del cliente con su manifiesto, título e icono iPhone',
+    customerHtml.includes('href="/p/panaderia-la-espiga/manifest.webmanifest"') &&
+    customerHtml.includes('<title>Panadería La Espiga</title>') &&
+    customerHtml.includes('apple-mobile-web-app-title" content="Panadería La Espiga"') &&
+    customerHtml.includes('apple-touch-icon') &&
+    customerHtml.includes('window.__installPrompt') &&
+    customerHtml.indexOf('window.__installPrompt') <
+      customerHtml.indexOf('/app.js'));
+  check('instalación: opción de icono siempre visible, no solo con aviso Chrome',
+    appJs.includes('Instalar como icono en mi teléfono') &&
+    appJs.includes('installInstructions') &&
+    appJs.includes('Agregar a pantalla de inicio') &&
+    appJs.includes('Instalar app') &&
+    !appJs.includes("localStorage.getItem('app-installed')") &&
+    (appJs.match(/id="install-slot"/g) || []).length >= 2);
+  const qrJs = await (await fetch(base + '/qrcode.js')).text();
+  check('QR ilustrado en Hoy con descarga para imprimir',
+    appJs.includes('qrPosterSvg') && appJs.includes('ESCANEA Y PIDE') &&
+    appJs.includes('Descargar QR para imprimir') &&
+    appJs.includes('downloadQrPoster') &&
+    qrJs.includes('QR Code Generator') &&
+    customerHtml.includes('/qrcode.js'));
   const indexHtml = await (await fetch(base + '/')).text();
   check('presentación animada pizarra con productos y nombre centrado',
     indexHtml.includes('id="splash"') &&
@@ -774,7 +810,7 @@ try {
   const chatLuisAntes = await req(
     '/api/public/panaderia-la-espiga/chat?token=' + luisToken);
   check('leído: chat del comprador sin aviso antes de marcar',
-    !chatLuisAntes.data.messages.some(m => /fue leído/.test(m.text)));
+    !chatLuisAntes.data.messages.some(m => /fue recibido/.test(m.text)));
   const marcarAjeno = await req(
     '/api/orders/' + pedidoLuis.data.order_id + '/read',
     { method: 'POST', cookie: cookieB, body: {} });
@@ -790,11 +826,11 @@ try {
   check('leído: al marcar, push al comprador correcto',
     marcar.status === 200 && marcar.data.notified === true &&
     Boolean(marcar.data.read_at) && hitCliente.path === '/cliente' &&
-    /fue leído/.test(payloadCliente.body));
+    /fue recibido/.test(payloadCliente.body));
   const chatLuisDespues = await req(
     '/api/public/panaderia-la-espiga/chat?token=' + luisToken);
   const avisosLeido = chatLuisDespues.data.messages
-    .filter(m => /Tu pedido fue leído/.test(m.text));
+    .filter(m => /Tu pedido fue recibido/.test(m.text));
   check('leído: mensaje automático en el chat del comprador',
     avisosLeido.length === 1 && avisosLeido[0].sender === 'panaderia');
   const ordersLeido = await req('/api/orders', { cookie: cookieA });
@@ -812,10 +848,45 @@ try {
     remarcar.data.already === true &&
     pushHits.length === antesRemarcar &&
     chatLuisFinal.data.messages
-      .filter(m => /Tu pedido fue leído/.test(m.text)).length === 1);
-  check('leído: interfaz con Marcar leído y estado Leído con hora',
-    appJs.includes('Marcar leído') && appJs.includes('data-read') &&
-    appJs.includes('Leído ${'));
+      .filter(m => /Tu pedido fue recibido/.test(m.text)).length === 1);
+  check('recibido: botón dice Recibido y estado Recibido con hora',
+    appJs.includes('data-read') && appJs.includes('>Recibido</button>') &&
+    appJs.includes('Recibido ${') && !appJs.includes('Marcar leído'));
+  // ---------- Chat para ambos de inmediato al hacer el pedido ----------
+  const pedidoAna = await req('/api/public/panaderia-la-espiga/order',
+    { method: 'POST', body: { customer_name: 'Ana',
+      fulfillment: 'retiro', date: 'mañana', time: '09:00',
+      payment_method: 'Pago móvil',
+      items: [{ product_id: prod.data.id, qty: 1 }] } });
+  const convsAdmin = await req('/api/conversations', { cookie: cookieA });
+  const convAna = convsAdmin.data.conversations
+    .find(c => c.customer_name === 'Ana');
+  check('chat inmediato: el pedido crea conversación visible al admin sin mensajes',
+    pedidoAna.status === 200 && Boolean(convAna) &&
+    convAna.messages.length === 0);
+  check('chat inmediato: la interfaz no esconde conversaciones sin mensajes',
+    !appJs.includes('c.messages.length)') &&
+    appJs.includes('Puedes escribirle de una vez'));
+  const adminPrimero = await req(
+    '/api/conversations/' + convAna.id + '/reply',
+    { method: 'POST', cookie: cookieA,
+      body: { text: 'Hola Ana, ya estamos con tu pedido' } });
+  const chatAna = await req('/api/public/panaderia-la-espiga/chat?token=' +
+    pedidoAna.data.chat_token);
+  check('chat inmediato: admin escribe primero y la clienta lo ve',
+    adminPrimero.status === 200 &&
+    chatAna.data.messages.some(m => m.sender === 'panaderia' &&
+      m.text.includes('ya estamos con tu pedido')));
+  const anaResponde = await req('/api/public/panaderia-la-espiga/chat',
+    { method: 'POST', body: { token: pedidoAna.data.chat_token,
+      customer_name: 'Ana', text: 'Gracias, paso a las 9' } });
+  const convsAdmin2 = await req('/api/conversations', { cookie: cookieA });
+  const convAna2 = convsAdmin2.data.conversations
+    .find(c => c.id === convAna.id);
+  check('chat inmediato: la clienta responde y el admin lo ve',
+    anaResponde.status === 200 &&
+    convAna2.messages.some(m => m.sender === 'cliente' &&
+      m.text.includes('paso a las 9')));
   // Aviso de prueba y desactivar.
   const beforeTest = pushHits.length;
   const testPush = await req('/api/push/test',

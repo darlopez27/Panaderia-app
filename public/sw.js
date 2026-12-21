@@ -1,8 +1,8 @@
-const CACHE = 'panaderia-v15';
+const CACHE = 'panaderia-v18';
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c =>
     c.addAll(['/', '/styles.css', '/app.js', '/icon-192.png', '/icon-512.png',
-              '/icon-maskable-512.png', '/manifest.webmanifest'])));
+              '/icon-maskable-512.png', '/manifest.webmanifest', '/qrcode.js'])));
   self.skipWaiting();
 });
 self.addEventListener('activate', e => e.waitUntil(
@@ -11,7 +11,9 @@ self.addEventListener('activate', e => e.waitUntil(
     .then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {
   if (e.request.url.includes('/api/')) return; // datos siempre en vivo
-  e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
+  e.respondWith(fetch(e.request).catch(async () =>
+    (await caches.match(e.request)) ||
+    (e.request.mode === 'navigate' ? caches.match('/') : undefined)));
 });
 
 // Avisos push: llegan aunque la app esté cerrada (pedido nuevo o

@@ -8,7 +8,9 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon-192.png" type="image/png">
 <link rel="apple-touch-icon" href="/icon-180.png">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Panadería">
 <style>
 /* Presentación al abrir: mismo fondo oscuro estilo pizarra de la
@@ -42,6 +44,21 @@ html,body{background:#1c1917}
 @media (prefers-reduced-motion:reduce){
   #splash .splash-icons svg,#splash-name,#splash .splash-tag{animation:none;opacity:1}}
 </style>
+<script>
+// Captura temprana del aviso de instalación: Chrome puede dispararlo
+// antes de que cargue app.js; si se pierde, el enlace se ve como un
+// link más del navegador y nunca sale la opción de icono.
+window.__installPrompt = null;
+window.addEventListener('beforeinstallprompt', e => {
+  e.preventDefault();
+  window.__installPrompt = e;
+  window.dispatchEvent(new Event('installprompt-ready'));
+});
+window.addEventListener('appinstalled', () => {
+  window.__installPrompt = null;
+  try { localStorage.setItem('app-installed:' + location.pathname, '1'); } catch {}
+});
+</script>
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -57,9 +74,10 @@ html,body{background:#1c1917}
   <div class="splash-tag">Panadería · Pastelería</div>
 </div>
 <div id="app"></div>
+<script src="/qrcode.js"></script>
 <script src="/app.js"></script>
 <script>
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').then(r => r.update()).catch(() => {});
 window.addEventListener('load', () => {
   setTimeout(() => {
     const s = document.getElementById('splash');

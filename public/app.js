@@ -199,11 +199,16 @@ async function disablePush() {
 }
 
 // ============ Instalación como icono ============
-// Una vez instalada, la opción de instalar desaparece: se detecta por
-// modo standalone, el evento appinstalled, las apps relacionadas ya
-// instaladas y una marca guardada en el teléfono. El botón se quita
-// del documento, no solo se oculta.
-let deferredInstall = null;
+// Al abrir el enlace (cliente o administrador) siempre sale la opción
+// clara de instalar como icono en la pantalla de inicio: un toque si
+// Chrome ofrece el aviso, y si no, las instrucciones de ese teléfono
+// (iPhone: Compartir → Agregar a pantalla de inicio; Android: menú
+// del navegador → Instalar app). Una vez instalada, la opción
+// desaparece: modo standalone, evento appinstalled, apps relacionadas
+// y marca guardada por ruta (instalar el panel no esconde la opción
+// en el enlace del cliente, ni al revés).
+let deferredInstall = window.__installPrompt || null;
+let installHelpOpen = false;
 const installKey = 'app-installed:' + location.pathname;
 const isStandalone = () =>
   ['standalone', 'minimal-ui', 'fullscreen'].some(m =>
@@ -211,40 +216,49 @@ const isStandalone = () =>
   navigator.standalone === true;
 const installDone = () => {
   try {
-    return isStandalone() || localStorage.getItem(installKey) === '1' ||
-      localStorage.getItem('app-installed') === '1';
+    return isStandalone() || localStorage.getItem(installKey) === '1';
   } catch { return isStandalone(); }
 };
 function markInstalled() {
   deferredInstall = null;
-  try {
-    localStorage.setItem(installKey, '1');
-    localStorage.setItem('app-installed', '1');
-  } catch {}
+  window.__installPrompt = null;
+  installHelpOpen = false;
+  try { localStorage.setItem(installKey, '1'); } catch {}
   const b = $('#install-btn');
   if (b) b.remove();
   const slot = $('#install-slot');
   if (slot) slot.innerHTML = '';
 }
+function installInstructions() {
+  const ua = navigator.userAgent || '';
+  if (/FBAN|FBAV|Instagram|WhatsApp|Line\//i.test(ua))
+    return 'Estás dentro de otra app: toca el menú ⋮ y elige «Abrir en Chrome». Ya en Chrome, toca este botón otra vez para instalar el icono.';
+  if (isIos())
+    return 'En iPhone: toca Compartir (el cuadro con la flecha ↑) y luego «Agregar a pantalla de inicio». Queda el icono en tu pantalla, como una app.';
+  return 'Toca el menú ⋮ de Chrome (arriba a la derecha) y elige «Instalar app» o «Agregar a pantalla principal». Queda el icono en tu pantalla, como una app.';
+}
 function showInstallBtn() {
   const slot = $('#install-slot');
   if (!slot) return;
-  if (installDone() || !deferredInstall) { slot.innerHTML = ''; return; }
-  if ($('#install-btn')) return;
-  const b = document.createElement('button');
-  b.className = 'btn ghost small';
-  b.id = 'install-btn';
-  b.textContent = 'Instalar en mi teléfono';
-  b.onclick = async () => {
-    if (!deferredInstall) return;
-    const promptEvent = deferredInstall;
-    deferredInstall = null;
-    promptEvent.prompt();
-    const choice = await promptEvent.userChoice.catch(() => null);
-    if (choice && choice.outcome === 'accepted') markInstalled();
-    else showInstallBtn();
+  if (installDone()) { slot.innerHTML = ''; return; }
+  slot.innerHTML =
+    '<button class="btn accent small" id="install-btn">' +
+    'Instalar como icono en mi teléfono</button>' +
+    (installHelpOpen
+      ? '<div class="install-help" id="install-help">' +
+        esc(installInstructions()) + '</div>' : '');
+  $('#install-btn').onclick = async () => {
+    if (deferredInstall) {
+      const promptEvent = deferredInstall;
+      deferredInstall = null;
+      window.__installPrompt = null;
+      promptEvent.prompt();
+      const choice = await promptEvent.userChoice.catch(() => null);
+      if (choice && choice.outcome === 'accepted') { markInstalled(); return; }
+    }
+    installHelpOpen = true;
+    showInstallBtn();
   };
-  slot.appendChild(b);
 }
 function checkInstalledRelatedApps() {
   if (installDone()) { markInstalled(); return; }
@@ -259,6 +273,11 @@ window.addEventListener('beforeinstallprompt', e => {
   deferredInstall = e;
   showInstallBtn();
 });
+window.addEventListener('installprompt-ready', () => {
+  if (installDone()) return;
+  deferredInstall = window.__installPrompt;
+  showInstallBtn();
+});
 window.addEventListener('appinstalled', markInstalled);
 try {
   ['standalone', 'minimal-ui', 'fullscreen'].forEach(m =>
@@ -271,6 +290,90 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) checkInstalledRelatedApps();
 });
 checkInstalledRelatedApps();
+
+
+// ============ QR ilustrado para el mostrador ============
+// Afiche pizarra oscura con iconos de panadería, como los fondos de
+// la app: nombre, QR grande sobre tarjeta blanca y el enlace. Al
+// escanearlo, el cliente llega a su menú y puede instalar el icono.
+function qrModules(text) {
+  qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
+  for (let type = 4; type <= 12; type++) {
+    try {
+      const qr = qrcode(type, 'M');
+      qr.addData(text);
+      qr.make();
+      return qr;
+    } catch {}
+  }
+  return null;
+}
+function qrPosterSvg(name, url) {
+  const qr = qrModules(url);
+  if (!qr) return '';
+  const n = qr.getModuleCount();
+  const box = 520, quiet = 4, cell = box / (n + quiet * 2);
+  let path = '';
+  for (let r = 0; r < n; r++) {
+    let run = 0;
+    for (let c = 0; c <= n; c++) {
+      if (c < n && qr.isDark(r, c)) { run++; continue; }
+      if (run) {
+        const x = 140 + (c - run + quiet) * cell, y = 330 + (r + quiet) * cell;
+        path += `M${x.toFixed(1)} ${y.toFixed(1)}h${(run * cell).toFixed(1)}` +
+          `v${cell.toFixed(1)}h${(-run * cell).toFixed(1)}Z`;
+        run = 0;
+      }
+    }
+  }
+  const icons = [
+    [70, 90, 1.1], [640, 80, 1.2], [60, 880, 1.2], [650, 870, 1.1],
+    [90, 470, .9], [660, 460, .9], [370, 60, .8], [360, 910, .8],
+  ].map(([x, y, k]) =>
+    `<g transform="translate(${x} ${y}) scale(${k})" fill="none" ` +
+    `stroke="#ffffff" stroke-opacity=".16" stroke-width="2.4" ` +
+    `stroke-linecap="round" stroke-linejoin="round">` +
+    `<path d="M8 42q0-20 24-20t24 20q0 9-12 9H20Q8 51 8 42Z"/>` +
+    `<path d="M21 34l6 8M32 31l6 9M43 34l5 7"/></g>`).join('');
+  const safeName = esc(name), safeUrl = esc(url.replace(/^https?:\/\//, ''));
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1000" ` +
+    `role="img" aria-label="Código QR de ${safeName}">` +
+    `<rect width="800" height="1000" fill="#1c1917"/>${icons}` +
+    `<circle cx="400" cy="150" r="46" fill="none" stroke="#fbbf24" stroke-width="3"/>` +
+    `<g transform="translate(368 118)" fill="none" stroke="#fbbf24" ` +
+    `stroke-width="3" stroke-linecap="round" stroke-linejoin="round">` +
+    `<path d="M8 42q0-20 24-20t24 20q0 9-12 9H20Q8 51 8 42Z"/>` +
+    `<path d="M21 34l6 8M32 31l6 9M43 34l5 7"/></g>` +
+    `<text x="400" y="248" text-anchor="middle" fill="#fff7ed" ` +
+    `font-family="Georgia,serif" font-size="44" font-weight="700">${safeName}</text>` +
+    `<text x="400" y="288" text-anchor="middle" fill="#fbbf24" ` +
+    `font-family="system-ui,sans-serif" font-size="25" font-weight="700" ` +
+    `letter-spacing="4">ESCANEA Y PIDE</text>` +
+    `<rect x="115" y="305" width="570" height="570" rx="36" fill="#ffffff"/>` +
+    `<path d="${path}" fill="#1c1917"/>` +
+    `<text x="400" y="928" text-anchor="middle" fill="#fff7ed" ` +
+    `font-family="system-ui,sans-serif" font-size="27" font-weight="600">` +
+    `Menú · Pedidos · Chat</text>` +
+    `<text x="400" y="962" text-anchor="middle" fill="#d6d3d1" ` +
+    `font-family="system-ui,sans-serif" font-size="20">${safeUrl}</text></svg>`;
+}
+function downloadQrPoster(name, url) {
+  const svg = qrPosterSvg(name, url);
+  const img = new Image();
+  img.onload = () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1600; canvas.height = 2000;
+    canvas.getContext('2d').drawImage(img, 0, 0, 1600, 2000);
+    canvas.toBlob(blob => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'qr-panaderia.png';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    }, 'image/png');
+  };
+  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
 
 const slugMatch = location.pathname.match(/^\/p\/([a-z0-9-]+)/);
 if (location.pathname === '/restablecer') resetScreen();
@@ -797,7 +900,8 @@ async function adminApp() {
   function shell(content) {
     return `
     ${headerHtml(bakery.name,
-      `<button class="gear" id="gear-btn" aria-label="Ajustes">${ICONS.gear}</button>`)}
+      `<button class="gear" id="gear-btn" aria-label="Ajustes">${ICONS.gear}</button>` +
+      '<div class="install-slot" id="install-slot"></div>')}
     ${rateBar(bakery.rate)}
     <div class="wrap">${content}</div>
     <nav class="tabs">${TABS.map(([k, label, icon]) =>
@@ -812,6 +916,7 @@ async function adminApp() {
       b.onclick = () => { tab = b.dataset.tab; render(); });
     const gear = $('#gear-btn');
     if (gear) gear.onclick = () => { tab = 'ajustes'; render(); };
+    showInstallBtn();
   }
   async function render() {
     const views = { hoy: viewHoy, pedidos: viewPedidos, chat: viewChat,
@@ -856,13 +961,16 @@ async function adminApp() {
         ${s.low_stock.map(p => `<div class="row"><span>${esc(p.name)}</span>
           <span class="badge b-low">quedan ${qtyFmt(p.stock)} ${esc(p.unit)} (mínimo ${qtyFmt(p.min_stock)})</span></div>`).join('')}
         </div>` : ''}
-      <div class="card"><h3>Enlace para tus clientes</h3>
+      <div class="card"><h3>Enlace y QR para tus clientes</h3>
         <div class="link-box">${esc(customerLink())}</div>
-        <div class="actions">
+        <div class="qr-poster" id="qr-poster"></div>
+        <div class="actions" style="justify-content:center">
           <button class="btn ghost small" id="copy-link">Copiar enlace</button>
+          <button class="btn accent small" id="download-qr">Descargar QR para imprimir</button>
         </div>
-        <div class="muted" style="margin-top:8px">Compártelo con tus clientes:
-          al abrirlo ven el menú, piden por el chat y el pedido llega aquí.</div>
+        <div class="muted" style="margin-top:8px">Imprime el QR y ponlo en el
+          mostrador: al escanearlo ven el menú, piden por el chat, el pedido
+          llega aquí y pueden instalar el icono en su teléfono.</div>
       </div>
       <div class="card"><h3>Avisos en este teléfono</h3>
         <div class="muted" id="push-status">Revisando avisos…</div>
@@ -872,6 +980,9 @@ async function adminApp() {
           de chat, aunque la app esté cerrada.</div>
       </div>`;
     return { html, wire() {
+      $('#qr-poster').innerHTML = qrPosterSvg(bakery.name, customerLink());
+      $('#download-qr').onclick = () =>
+        downloadQrPoster(bakery.name, customerLink());
       $('#copy-link').onclick = async () => {
         try { await navigator.clipboard.writeText(customerLink()); banner('Enlace copiado'); }
         catch { banner(customerLink()); }
@@ -944,7 +1055,7 @@ async function adminApp() {
           <span class="badge b-pendiente">Pendiente</span>
           <span class="badge ${o.payment === 'pagado' ? 'b-pagado' : 'b-debe'}">
             ${o.payment === 'pagado' ? 'Pagado' : 'Por cobrar'}</span>
-          ${o.read_at ? `<span class="badge b-pagado">Leído ${esc(new Date(o.read_at).toLocaleTimeString('es-VE', { hour: 'numeric', minute: '2-digit' }))}</span>` : ''}</span>
+          ${o.read_at ? `<span class="badge b-pagado">Recibido ${esc(new Date(o.read_at).toLocaleTimeString('es-VE', { hour: 'numeric', minute: '2-digit' }))}</span>` : ''}</span>
           <b>${money(o.total)}</b></div>
         <div class="muted">${o.items.map(i =>
           `${qtyFmt(i.qty)} × ${esc(i.product_name)}`).join(' · ')}</div>
@@ -953,7 +1064,7 @@ async function adminApp() {
           ${o.phone ? ' · ' + esc(o.phone) : ''}${o.notes ? ' · ' + esc(o.notes) : ''}
           ${o.payment_method ? ' · ' + esc(o.payment_method) : ''}</div>
         <div class="actions">
-          ${o.read_at ? '' : `<button class="btn accent small" data-read="${o.id}">Marcar leído</button>`}
+          ${o.read_at ? '' : `<button class="btn accent small" data-read="${o.id}">Recibido</button>`}
           <button class="btn ghost small" data-pay="${o.id}">
             ${o.payment === 'pagado' ? 'Marcar por cobrar' : 'Marcar pagado'}</button>
           <button class="btn ghost small" data-edit="${o.id}">Editar</button>
@@ -1081,22 +1192,25 @@ async function adminApp() {
 
   async function viewChat() {
     const { conversations } = await api('/api/conversations');
-    const withMsgs = conversations.filter(c => c.messages.length);
-    const html = `<h2>Chat</h2>` + (withMsgs.length
-      ? withMsgs.map(c => `
+    // Todas las conversaciones: también la que se crea al hacer un
+    // pedido, aunque el cliente no haya escrito todavía, para que el
+    // administrador pueda escribirle primero de inmediato.
+    const html = `<h2>Chat</h2>` + (conversations.length
+      ? conversations.map(c => `
         <div class="card"><h3>${esc(c.customer_name)}</h3>
-          <div class="chat">${c.messages.map(m =>
-            `<div class="msg ${m.sender === 'cliente' ? 'msg-cliente msg-theirs' : 'msg-panaderia msg-mine'}">${esc(m.text)}</div>`).join('')}
+          <div class="chat">${c.messages.length ? c.messages.map(m =>
+            `<div class="msg ${m.sender === 'cliente' ? 'msg-cliente msg-theirs' : 'msg-panaderia msg-mine'}">${esc(m.text)}</div>`).join('')
+            : '<div class="muted">Hizo un pedido. Puedes escribirle de una vez, sin esperar que escriba primero.</div>'}
           </div>
           <div class="chatbar">
-            <input data-reply-input="${c.id}" placeholder="Responder como la panadería">
+            <input data-reply-input="${c.id}" placeholder="Escribir como la panadería">
             <button class="btn accent" data-reply="${c.id}">Enviar</button>
           </div>
           <div class="actions">
             <button class="btn danger small" data-del-conv="${c.id}">Eliminar conversación</button>
           </div>
         </div>`).join('')
-      : '<div class="card muted">Todavía no hay conversaciones. Cuando un cliente pida por el chat, aparece aquí.</div>');
+      : '<div class="card muted">Todavía no hay conversaciones. Cuando un cliente haga un pedido o escriba por el chat, aparece aquí y puedes escribirle de inmediato.</div>');
     return { html, wire() {
       document.querySelectorAll('[data-reply]').forEach(b => {
         const input = document.querySelector(
