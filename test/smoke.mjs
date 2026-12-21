@@ -473,6 +473,65 @@ try {
     appJs.includes('Instalar app') &&
     !appJs.includes("localStorage.getItem('app-installed')") &&
     (appJs.match(/id="install-slot"/g) || []).length >= 2);
+  check('instalación: botón una sola vez, fuera tras instalar/abrir del icono',
+    appJs.includes("const installKey = 'app-installed-v2:' + location.pathname") &&
+    appJs.includes("localStorage.removeItem('app-installed:' + location.pathname)") &&
+    appJs.includes("matchMedia('(display-mode: ' + m + ')')") &&
+    appJs.includes("'standalone', 'minimal-ui'") &&
+    appJs.includes('navigator.standalone === true') &&
+    appJs.includes("window.addEventListener('appinstalled', markInstalled)") &&
+    appJs.includes('getInstalledRelatedApps') &&
+    (appJs.match(/id="install-slot"/g) || []).length >= 4 &&
+    (appJs.match(/showInstallBtn\(\)/g) || []).length >= 4);
+  const shotNarrow = await fetch(base + '/screenshot-narrow.png');
+  const shotWide = await fetch(base + '/screenshot-wide.png');
+  check('instalación: capturas del manifiesto para instalación enriquecida',
+    manifest.screenshots?.some(s => s.form_factor === 'narrow' &&
+      s.sizes === '1080x1920') &&
+    manifest.screenshots?.some(s => s.form_factor === 'wide' &&
+      s.sizes === '1920x1080') &&
+    rootManifest.screenshots?.length >= 2 &&
+    shotNarrow.status === 200 && shotWide.status === 200 &&
+    (shotNarrow.headers.get('content-type') || '').includes('image/png'));
+  // Simulación de la lógica real de instalación extraída de app.js:
+  // sin instalar (navegador, marca vieja puesta) el botón aparece;
+  // en standalone (abierto desde el icono) desaparece.
+  {
+    const vm = await import('vm');
+    const seg = appJs.slice(appJs.indexOf('let deferredInstall'),
+      appJs.indexOf('// ============ QR ilustrado'));
+    const runInstall = (standalone, store) => {
+      const slot = { innerHTML: '' };
+      const btn = { onclick: null, remove() { slot.innerHTML = ''; } };
+      const sandbox = {
+        window: { __installPrompt: null, addEventListener() {} },
+        navigator: { userAgent: 'Chrome Android', standalone: false },
+        location: { pathname: '/' },
+        localStorage: {
+          getItem: k => store[k] ?? null,
+          setItem: (k, v) => { store[k] = v; },
+          removeItem: k => { delete store[k]; },
+        },
+        matchMedia: q => ({ matches: standalone &&
+          q.includes('standalone'), addEventListener() {} }),
+        document: { hidden: false, addEventListener() {} },
+        $: sel => sel === '#install-slot' ? slot : btn,
+        esc: s => s, isIos: () => false, console,
+      };
+      vm.createContext(sandbox);
+      vm.runInContext(seg + '\nshowInstallBtn();', sandbox);
+      return slot.innerHTML;
+    };
+    const viejo = { 'app-installed:/': '1' };
+    check('instalación: en navegador sin instalar el botón aparece arriba',
+      runInstall(false, viejo).includes('Instalar como icono en mi teléfono') &&
+      !('app-installed:/' in viejo));
+    check('instalación: abierto desde el icono (standalone) el botón desaparece',
+      runInstall(true, {}) === '');
+    const trasInstalar = { 'app-installed-v2:/': '1' };
+    check('instalación: tras instalar no vuelve a salir (una sola vez)',
+      runInstall(false, trasInstalar) === '');
+  }
   const qrJs = await (await fetch(base + '/qrcode.js')).text();
   check('QR ilustrado en Hoy con descarga para imprimir',
     appJs.includes('qrPosterSvg') && appJs.includes('ESCANEA Y PIDE') &&

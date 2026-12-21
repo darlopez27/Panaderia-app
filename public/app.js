@@ -203,15 +203,25 @@ async function disablePush() {
 // clara de instalar como icono en la pantalla de inicio: un toque si
 // Chrome ofrece el aviso, y si no, las instrucciones de ese teléfono
 // (iPhone: Compartir → Agregar a pantalla de inicio; Android: menú
-// del navegador → Instalar app). Una vez instalada, la opción
-// desaparece: modo standalone, evento appinstalled, apps relacionadas
-// y marca guardada por ruta (instalar el panel no esconde la opción
-// en el enlace del cliente, ni al revés).
+// del navegador → Instalar app). El botón sale UNA sola vez, arriba
+// y de inmediato (panel, enlace del cliente y pantalla de Entrar),
+// solo antes de instalar. Tras instalar desaparece y no vuelve:
+// abrir desde el icono (standalone), evento appinstalled, aviso de
+// Chrome aceptado, apps relacionadas instaladas y marca guardada
+// por ruta (instalar el panel no esconde la opción en el enlace del
+// cliente, ni al revés). La marca es v2: la marca anterior podía
+// quedar puesta sin instalación real y escondía el botón para
+// siempre en el navegador (foto de DARWIN en Hoy sin botón); las
+// marcas viejas se borran y la nueva solo se pone al instalar.
 let deferredInstall = window.__installPrompt || null;
 let installHelpOpen = false;
-const installKey = 'app-installed:' + location.pathname;
+const installKey = 'app-installed-v2:' + location.pathname;
+try {
+  localStorage.removeItem('app-installed:' + location.pathname);
+  localStorage.removeItem('app-installed');
+} catch {}
 const isStandalone = () =>
-  ['standalone', 'minimal-ui', 'fullscreen'].some(m =>
+  ['standalone', 'minimal-ui'].some(m =>
     matchMedia('(display-mode: ' + m + ')').matches) ||
   navigator.standalone === true;
 const installDone = () => {
@@ -242,7 +252,7 @@ function showInstallBtn() {
   if (!slot) return;
   if (installDone()) { slot.innerHTML = ''; return; }
   slot.innerHTML =
-    '<button class="btn accent small" id="install-btn">' +
+    '<button class="btn accent install-btn" id="install-btn">' +
     'Instalar como icono en mi teléfono</button>' +
     (installHelpOpen
       ? '<div class="install-help" id="install-help">' +
@@ -280,7 +290,7 @@ window.addEventListener('installprompt-ready', () => {
 });
 window.addEventListener('appinstalled', markInstalled);
 try {
-  ['standalone', 'minimal-ui', 'fullscreen'].forEach(m =>
+  ['standalone', 'minimal-ui'].forEach(m =>
     matchMedia('(display-mode: ' + m + ')').addEventListener('change', e => {
       if (e.matches) markInstalled();
     }));
@@ -1662,7 +1672,8 @@ function authScreen() {
     const titles = { login: 'Entrar', register: 'Crear cuenta de panadería',
       forgotPass: 'Recuperar contraseña', forgotEmail: 'Recuperar correo' };
     app.innerHTML = `
-      ${headerHtml('Panadería')}
+      ${headerHtml('Panadería',
+        '<div class="install-slot" id="install-slot"></div>')}
       <div class="wrap">
         <div class="card">
           <h2 style="margin-top:0;text-align:center">${titles[mode]}</h2>
@@ -1688,6 +1699,7 @@ function authScreen() {
           </div>
         </div>
       </div>`;
+    showInstallBtn();
     document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
       mode = b.dataset.mode; draw();
     });
@@ -1730,7 +1742,8 @@ function authScreen() {
 function resetScreen() {
   const token = new URLSearchParams(location.search).get('token') || '';
   app.innerHTML = `
-    ${headerHtml('Panadería')}
+    ${headerHtml('Panadería',
+      '<div class="install-slot" id="install-slot"></div>')}
     <div class="wrap"><div class="card">
       <h2 style="margin-top:0;text-align:center">Contraseña nueva</h2>
       <label>Escribe tu contraseña nueva</label>
@@ -1738,6 +1751,7 @@ function resetScreen() {
       <div class="err" id="r-err"></div>
       <button class="btn accent block" id="r-go">Guardar contraseña</button>
     </div></div>`;
+  showInstallBtn();
   const rGoBtn = $('#r-go');
   formKeys(app, () => rGoBtn.click(), null);
   rGoBtn.onclick = guarded(rGoBtn, async () => {

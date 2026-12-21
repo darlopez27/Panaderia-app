@@ -56,7 +56,7 @@ window.addEventListener('beforeinstallprompt', e => {
 });
 window.addEventListener('appinstalled', () => {
   window.__installPrompt = null;
-  try { localStorage.setItem('app-installed:' + location.pathname, '1'); } catch {}
+  try { localStorage.setItem('app-installed-v2:' + location.pathname, '1'); } catch {}
 });
 </script>
 <link rel="stylesheet" href="/styles.css">

@@ -1949,10 +1949,18 @@ app.get('/p/:slug/manifest.webmanifest', wrap(async (req, res) => {
     lang: 'es',
     dir: 'ltr',
     prefer_related_applications: false,
+    description: 'Pide en ' + name + ' desde tu teléfono: menú, chat e icono en tu pantalla.',
+    categories: ['food', 'shopping'],
     background_color: '#1c1917',
     theme_color: '#1c1917',
     related_applications: [{ platform: 'webapp',
       url: '/p/' + req.params.slug + '/manifest.webmanifest' }],
+    screenshots: [
+      { src: '/screenshot-narrow.png', sizes: '1080x1920', type: 'image/png',
+        form_factor: 'narrow', label: 'Menú de la panadería en el teléfono' },
+      { src: '/screenshot-wide.png', sizes: '1920x1080', type: 'image/png',
+        form_factor: 'wide', label: 'Panel de la panadería' },
+    ],
     icons: [
       { src: '/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
       { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
