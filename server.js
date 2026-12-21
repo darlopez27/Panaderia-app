@@ -177,6 +177,15 @@ async function initDb() {
     "ALTER TABLE conversations ADD COLUMN token TEXT DEFAULT ''",
     // Medio de pago elegido al confirmar el pedido.
     "ALTER TABLE orders ADD COLUMN payment_method TEXT DEFAULT ''",
+    // Pedido leído por la panadería: fecha/hora en que se marcó.
+    // Al marcarlo se avisa al comprador (chat interno y push si lo
+    // activó); antes de marcarlo no sale ningún aviso.
+    "ALTER TABLE orders ADD COLUMN read_at TEXT DEFAULT ''",
+    'ALTER TABLE orders ADD COLUMN conversation_id INTEGER',
+    // Avisos push también para el cliente comprador, separados de
+    // los del administrador (owner_type 'admin' | 'cliente').
+    "ALTER TABLE push_subscriptions ADD COLUMN owner_type TEXT DEFAULT 'admin'",
+    'ALTER TABLE push_subscriptions ADD COLUMN conversation_id INTEGER',
   ]) { try { await db.run(alter); } catch {} }
 }
 
@@ -347,12 +356,10 @@ async function sendOnePush(sub, payloadText) {
 // Envía a todos los teléfonos de una panadería. No bloquea la
 // respuesta al cliente; las suscripciones vencidas (404/410) se
 // borran solas. Nunca lanza: un fallo de push no tumba un pedido.
-function notifyBakeryPush(bakeryId, payload) {
+function sendPushTo(subs, payload, label) {
   if (!vapid) return Promise.resolve(0);
   const text = JSON.stringify(payload);
   return (async () => {
-    const subs = await db.run(
-      'SELECT * FROM push_subscriptions WHERE bakery_id=?', [bakeryId]);
     let sent = 0;
     await Promise.all(subs.map(async (sub) => {
       try {
@@ -360,7 +367,7 @@ function notifyBakeryPush(bakeryId, payload) {
         if (status === 404 || status === 410) {
           await db.run('DELETE FROM push_subscriptions WHERE id=?', [sub.id]);
         } else if (status >= 200 && status < 300) sent++;
-        else console.error('Push rechazado (' + status + ') para la panadería ' + bakeryId);
+        else console.error('Push rechazado (' + status + ') para ' + label);
       } catch (e) {
         console.error('No se pudo enviar el aviso push:', e.message);
       }
@@ -370,6 +377,24 @@ function notifyBakeryPush(bakeryId, payload) {
     console.error('Error enviando avisos push:', e.message);
     return 0;
   });
+}
+// Solo teléfonos del administrador de esa panadería (nunca los del
+// cliente comprador, que van aparte por conversación).
+async function notifyBakeryPush(bakeryId, payload) {
+  if (!vapid) return 0;
+  const subs = await db.run(
+    "SELECT * FROM push_subscriptions WHERE bakery_id=? AND " +
+    "(owner_type='admin' OR owner_type IS NULL OR owner_type='')",
+    [bakeryId]);
+  return sendPushTo(subs, payload, 'la panadería ' + bakeryId);
+}
+// Teléfonos del cliente comprador de una conversación.
+async function notifyCustomerPush(conversationId, payload) {
+  if (!vapid || !conversationId) return 0;
+  const subs = await db.run(
+    "SELECT * FROM push_subscriptions WHERE conversation_id=? AND owner_type='cliente'",
+    [conversationId]);
+  return sendPushTo(subs, payload, 'el cliente');
 }
 function validPushEndpoint(endpoint) {
   let u;
@@ -384,19 +409,21 @@ function validPushEndpoint(endpoint) {
   // el servidor real).
   return u.protocol === 'http:' && process.env.PUSH_ALLOW_HTTP === '1';
 }
-app.get('/api/push/public-key', auth, (req, res) => {
+app.get('/api/push/public-key', (req, res) => {
   if (!vapid)
     return res.status(503).json({ error: 'Los avisos push no están configurados en el servidor' });
   res.json({ public_key: vapid.publicKey });
 });
 app.get('/api/push/status', auth, wrap(async (req, res) => {
   const rows = await db.run(
-    'SELECT COUNT(*) AS n FROM push_subscriptions WHERE bakery_id=?',
+    "SELECT COUNT(*) AS n FROM push_subscriptions WHERE bakery_id=? AND " +
+    "(owner_type='admin' OR owner_type IS NULL OR owner_type='')",
     [req.bakeryId]);
   let mine = false;
   if (req.query.endpoint) {
     const r = await db.run(
-      'SELECT id FROM push_subscriptions WHERE bakery_id=? AND endpoint=?',
+      "SELECT id FROM push_subscriptions WHERE bakery_id=? AND endpoint=? AND " +
+      "(owner_type='admin' OR owner_type IS NULL OR owner_type='')",
       [req.bakeryId, String(req.query.endpoint)]);
     mine = r.length > 0;
   }
@@ -414,11 +441,12 @@ app.post('/api/push/subscribe', auth, wrap(async (req, res) => {
   // Un mismo teléfono que cambia de cuenta pasa a la panadería nueva.
   await db.run(
     `INSERT INTO push_subscriptions
-       (bakery_id,endpoint,p256dh,auth,user_agent,created,last_seen)
-     VALUES (?,?,?,?,?,?,?)
+       (bakery_id,endpoint,p256dh,auth,user_agent,created,last_seen,owner_type,conversation_id)
+     VALUES (?,?,?,?,?,?,?,'admin',NULL)
      ON CONFLICT(endpoint) DO UPDATE SET bakery_id=excluded.bakery_id,
        p256dh=excluded.p256dh, auth=excluded.auth,
-       user_agent=excluded.user_agent, last_seen=excluded.last_seen`,
+       user_agent=excluded.user_agent, last_seen=excluded.last_seen,
+       owner_type='admin', conversation_id=NULL`,
     [req.bakeryId, String(sub.endpoint), String(keys.p256dh),
      String(keys.auth),
      String(req.headers['user-agent'] || '').slice(0, 200), now(), now()]);
@@ -428,7 +456,8 @@ app.post('/api/push/unsubscribe', auth, wrap(async (req, res) => {
   const endpoint = String((req.body || {}).endpoint || '');
   if (endpoint)
     await db.run(
-      'DELETE FROM push_subscriptions WHERE bakery_id=? AND endpoint=?',
+      "DELETE FROM push_subscriptions WHERE bakery_id=? AND endpoint=? AND " +
+      "(owner_type='admin' OR owner_type IS NULL OR owner_type='')",
       [req.bakeryId, endpoint]);
   res.json({ ok: true });
 }));
@@ -443,6 +472,53 @@ app.post('/api/push/test', auth, wrap(async (req, res) => {
     return res.status(400).json({
       error: 'No hay ningún teléfono con avisos activados todavía' });
   res.json({ ok: true, sent });
+}));
+// Avisos push del cliente comprador: se suscribe desde el chat de la
+// panadería con su token de conversación. Si todavía no tiene
+// conversación, se crea y se le devuelve el token para guardarlo.
+app.post('/api/public/:slug/push/subscribe', wrap(async (req, res) => {
+  const rows = await db.run('SELECT id FROM bakeries WHERE slug=?',
+    [req.params.slug]);
+  if (!rows.length)
+    return res.status(404).json({ error: 'Panadería no encontrada' });
+  const bakeryId = rows[0].id;
+  const sub = (req.body || {}).subscription || {};
+  const keys = sub.keys || {};
+  const p256dh = fromB64url(keys.p256dh);
+  const authSecret = fromB64url(keys.auth);
+  if (!validPushEndpoint(sub.endpoint) || p256dh.length !== 65 ||
+      p256dh[0] !== 4 || authSecret.length < 16)
+    return res.status(400).json({ error: 'Suscripción de avisos no válida' });
+  let conv = await chatConversation(bakeryId, (req.body || {}).token);
+  if (!conv) {
+    const token = crypto.randomBytes(18).toString('hex');
+    const name = String((req.body || {}).customer_name || 'Cliente').slice(0, 80);
+    const ins = await db.run(
+      'INSERT INTO conversations (bakery_id,order_id,customer_name,created,token) VALUES (?,?,?,?,?) RETURNING id',
+      [bakeryId, null, name, now(), token]);
+    conv = { id: ins[0].id, token, customer_name: name };
+  }
+  await db.run(
+    `INSERT INTO push_subscriptions
+       (bakery_id,endpoint,p256dh,auth,user_agent,created,last_seen,owner_type,conversation_id)
+     VALUES (?,?,?,?,?,?,?,'cliente',?)
+     ON CONFLICT(endpoint) DO UPDATE SET bakery_id=excluded.bakery_id,
+       p256dh=excluded.p256dh, auth=excluded.auth,
+       user_agent=excluded.user_agent, last_seen=excluded.last_seen,
+       owner_type='cliente', conversation_id=excluded.conversation_id`,
+    [bakeryId, String(sub.endpoint), String(keys.p256dh),
+     String(keys.auth),
+     String(req.headers['user-agent'] || '').slice(0, 200), now(), now(),
+     conv.id]);
+  res.json({ ok: true, token: conv.token });
+}));
+app.post('/api/public/:slug/push/unsubscribe', wrap(async (req, res) => {
+  const endpoint = String((req.body || {}).endpoint || '');
+  if (endpoint)
+    await db.run(
+      "DELETE FROM push_subscriptions WHERE endpoint=? AND owner_type='cliente'",
+      [endpoint]);
+  res.json({ ok: true });
 }));
 app.get('/health', wrap(async (req, res) => {
   await db.run('SELECT 1');
@@ -1438,7 +1514,9 @@ async function restoreStock(order) {
 }
 
 // El cliente NO recibe mensajes de estado del pedido (en espera,
- // horneando, listo, saliendo/entregado). Solo respuestas manuales.
+// horneando, listo, saliendo/entregado). Única excepción pedida por
+// DARWIN: cuando la panadería marca la orden como leída, ahí sí se
+// le avisa al comprador. Antes de marcarla no sale ningún aviso.
 const STATUS_TEXT_RE = /tu pedido (ya se está horneando|está listo|fue entregado|volvió a pendiente)|en espera|está horneando|saliendo/i;
 const isStatusText = t => STATUS_TEXT_RE.test(String(t || ''));
 
@@ -1456,6 +1534,68 @@ app.patch('/api/orders/:id', auth, wrap(async (req, res) => {
   }
   if (payment) await db.run('UPDATE orders SET payment=? WHERE id=?', [payment, id]);
   res.json({ ok: true, warnings });
+}));
+
+// Marcar pedido como leído: SOLO al marcarlo se le avisa al
+// comprador (mensaje automático en su chat interno y push si activó
+// avisos en su teléfono). Si ya estaba leído, no se duplica el aviso.
+app.post('/api/orders/:id/read', auth, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const order = (await db.run('SELECT * FROM orders WHERE id=? AND bakery_id=?',
+    [id, req.bakeryId]))[0];
+  if (!order) return res.status(404).json({ error: 'Pedido no encontrado' });
+  if (order.read_at)
+    return res.json({ ok: true, read_at: order.read_at, already: true });
+  const readAt = now();
+  // Actualización condicionada: si otra marca ganó la carrera, no
+  // se vuelve a notificar.
+  const upd = await db.run(
+    "UPDATE orders SET read_at=? WHERE id=? AND bakery_id=? AND " +
+    "(read_at='' OR read_at IS NULL) RETURNING id",
+    [readAt, id, req.bakeryId]);
+  if (!upd.length) {
+    const again = (await db.run('SELECT read_at FROM orders WHERE id=?',
+      [id]))[0];
+    return res.json({ ok: true, read_at: again ? again.read_at : readAt,
+      already: true });
+  }
+  const items = await db.run(
+    'SELECT * FROM order_items WHERE order_id=?', [id]);
+  const resumen = items.map(i => i.qty + ' × ' + i.product_name).join(', ');
+  const bk = await getBakery(req.bakeryId);
+  const bakeryName = bk ? bk.name : 'La panadería';
+  const text = 'Tu pedido fue leído por ' + bakeryName + '.' +
+    (resumen ? ' (' + resumen + ' · $' + Number(order.total).toFixed(2) + ')' : '');
+  // Conversación del comprador: la enlazada al pedido; si es un
+  // pedido viejo sin enlace, la conversación con su mismo nombre.
+  let conv = null;
+  if (order.conversation_id)
+    conv = (await db.run(
+      'SELECT * FROM conversations WHERE id=? AND bakery_id=?',
+      [order.conversation_id, req.bakeryId]))[0] || null;
+  if (!conv)
+    conv = (await db.run(
+      'SELECT * FROM conversations WHERE bakery_id=? AND lower(customer_name)=lower(?) ORDER BY id DESC',
+      [req.bakeryId, order.customer_name]))[0] || null;
+  if (!conv) {
+    const token = crypto.randomBytes(18).toString('hex');
+    const ins = await db.run(
+      'INSERT INTO conversations (bakery_id,order_id,customer_name,created,token) VALUES (?,?,?,?,?) RETURNING id',
+      [req.bakeryId, id, order.customer_name, now(), token]);
+    conv = { id: ins[0].id, token };
+  }
+  await db.run(
+    'UPDATE orders SET conversation_id=? WHERE id=?', [conv.id, id]);
+  await db.run(
+    'INSERT INTO messages (conversation_id,sender,text,created) VALUES (?,?,?,?)',
+    [conv.id, 'panaderia', text, now()]);
+  notifyCustomerPush(conv.id, {
+    title: bakeryName,
+    body: text.slice(0, 180),
+    url: bk && bk.slug ? '/p/' + bk.slug : '/',
+    tag: 'pedido-leido-' + id,
+  });
+  res.json({ ok: true, read_at: readAt, notified: true });
 }));
 
 // Editar pedido completo (cliente, fecha, productos, cantidades…)
@@ -1683,8 +1823,22 @@ app.post('/api/public/:slug/order', wrap(async (req, res) => {
   if (!existing.length)
     await db.run('INSERT INTO customers (bakery_id,name,phone,address,created) VALUES (?,?,?,?,?)',
       [bakeryId, o.customer_name, o.phone || '', o.address || '', now()]);
-  // El pedido NO se mezcla con el chat: la conversación del cliente
-  // vive en su página aparte (ver /api/public/:slug/chat).
+  // Conversación del comprador enlazada al pedido (sin mensajes
+  // todavía): sirve para avisarle SOLO cuando la panadería marque
+  // la orden como leída. Al llegar el pedido no se le avisa nada.
+  let conv = await chatConversation(bakeryId, o.chat_token);
+  if (!conv) {
+    const chatToken = crypto.randomBytes(18).toString('hex');
+    const ins = await db.run(
+      'INSERT INTO conversations (bakery_id,order_id,customer_name,created,token) VALUES (?,?,?,?,?) RETURNING id',
+      [bakeryId, orderId, o.customer_name, now(), chatToken]);
+    conv = { id: ins[0].id, token: chatToken };
+  } else {
+    await db.run('UPDATE conversations SET order_id=? WHERE id=?',
+      [orderId, conv.id]);
+  }
+  await db.run('UPDATE orders SET conversation_id=? WHERE id=?',
+    [conv.id, orderId]);
   const bk = await getBakery(bakeryId);
   const rate = effectiveRates(bk).tasa_bcv;
   notifyBakeryPush(bakeryId, {
@@ -1695,6 +1849,7 @@ app.post('/api/public/:slug/order', wrap(async (req, res) => {
     url: '/', tag: 'pedido-' + orderId,
   });
   res.json({ ok: true, order_id: orderId, total, total_bs: total * rate, rate, token,
+    chat_token: conv.token,
     payment_method: o.payment_method, warnings });
 }));
 

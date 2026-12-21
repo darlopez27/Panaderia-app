@@ -154,8 +154,14 @@ try {
       items: [{ product_id: prod.data.id, qty: 1 }] } });
   check('pedido sin medio de pago se rechaza', sinPago.status === 400);
   const convsTrasPedido = await req('/api/conversations', { cookie: cookieA });
-  check('el pedido no se mezcla con el chat (sin conversación del pedido)',
-    convsTrasPedido.data.conversations.length === 0);
+  check('pedido enlazado a su chat sin mensajes (sin aviso al llegar)',
+    convsTrasPedido.data.conversations.length === 1 &&
+    convsTrasPedido.data.conversations[0].messages.length === 0 &&
+    Boolean(order.data.chat_token));
+  const chatCompradora = await req(
+    '/api/public/panaderia-la-espiga/chat?token=' + order.data.chat_token);
+  check('al llegar el pedido NO se le avisa al comprador',
+    chatCompradora.data.messages.length === 0);
   // Chat en página aparte: conversación propia, guardada con token
   const chat1 = await req('/api/public/panaderia-la-espiga/chat',
     { method: 'POST', body: { customer_name: 'María Pérez',
@@ -171,7 +177,7 @@ try {
     chatGet.data.messages[0].text === 'Hola, ¿tienen pan de jamón?');
   const convs = await req('/api/conversations', { cookie: cookieA });
   check('conversación visible en Chat del administrador',
-    convs.data.conversations.length === 1 &&
+    convs.data.conversations.length === 2 &&
     convs.data.conversations[0].messages.length === 1 &&
     !convs.data.conversations[0].messages
       .some(m => /panes franceses|Total:/.test(m.text)));
@@ -670,7 +676,9 @@ try {
     Buffer.from(pubKeyRes.data.public_key, 'base64url').length === 65 &&
     !JSON.stringify(pubKeyRes.data).includes('private'));
   const pubKeyNoAuth = await req('/api/push/public-key');
-  check('push: sin sesión no se entrega la clave', pubKeyNoAuth.status === 401);
+  check('push: clave pública disponible también para el cliente',
+    pubKeyNoAuth.status === 200 &&
+    pubKeyNoAuth.data.public_key === pubKeyRes.data.public_key);
   const subA = makeSub('/telefono-a');
   const subGone = makeSub('/gone');
   const subB = makeSub('/telefono-b');
@@ -739,6 +747,75 @@ try {
     chatHit.path === '/telefono-a' &&
     /Mensaje nuevo/.test(chatPayload.title) &&
     chatPayload.body.includes('pan campesino'));
+  // ---------- Pedido leído: aviso SOLO al marcar la orden ----------
+  const subCliente = makeSub('/cliente');
+  const chatLuis = await req('/api/public/panaderia-la-espiga/chat',
+    { method: 'POST', body: { customer_name: 'Luis',
+      text: 'Hola, soy Luis' } });
+  const luisToken = chatLuis.data.token;
+  const subClienteRes = await req(
+    '/api/public/panaderia-la-espiga/push/subscribe', { method: 'POST',
+      body: { token: luisToken, customer_name: 'Luis',
+        subscription: subCliente.subscription } });
+  check('leído: cliente activa avisos push en su teléfono',
+    subClienteRes.status === 200 && subClienteRes.data.token === luisToken);
+  const antesPedidoLuis = pushHits.length;
+  const pedidoLuis = await req('/api/public/panaderia-la-espiga/order',
+    { method: 'POST', body: { customer_name: 'Luis',
+      fulfillment: 'retiro', date: 'tarde', time: '15:00',
+      payment_method: 'Pago directo en la panadería',
+      chat_token: luisToken,
+      items: [{ product_id: prod.data.id, qty: 2 }] } });
+  await waitPush(antesPedidoLuis + 1);
+  await new Promise(r => setTimeout(r, 300));
+  check('leído: al llegar el pedido no sale aviso al comprador',
+    pedidoLuis.status === 200 &&
+    !pushHits.slice(antesPedidoLuis).some(h => h.path === '/cliente'));
+  const chatLuisAntes = await req(
+    '/api/public/panaderia-la-espiga/chat?token=' + luisToken);
+  check('leído: chat del comprador sin aviso antes de marcar',
+    !chatLuisAntes.data.messages.some(m => /fue leído/.test(m.text)));
+  const marcarAjeno = await req(
+    '/api/orders/' + pedidoLuis.data.order_id + '/read',
+    { method: 'POST', cookie: cookieB, body: {} });
+  check('leído: aislamiento, B no puede marcar pedido de A',
+    marcarAjeno.status === 404);
+  const antesMarcar = pushHits.length;
+  const marcar = await req(
+    '/api/orders/' + pedidoLuis.data.order_id + '/read',
+    { method: 'POST', cookie: cookieA, body: {} });
+  await waitPush(antesMarcar + 1);
+  const hitCliente = pushHits[pushHits.length - 1];
+  const payloadCliente = decryptPush(subCliente, hitCliente.body);
+  check('leído: al marcar, push al comprador correcto',
+    marcar.status === 200 && marcar.data.notified === true &&
+    Boolean(marcar.data.read_at) && hitCliente.path === '/cliente' &&
+    /fue leído/.test(payloadCliente.body));
+  const chatLuisDespues = await req(
+    '/api/public/panaderia-la-espiga/chat?token=' + luisToken);
+  const avisosLeido = chatLuisDespues.data.messages
+    .filter(m => /Tu pedido fue leído/.test(m.text));
+  check('leído: mensaje automático en el chat del comprador',
+    avisosLeido.length === 1 && avisosLeido[0].sender === 'panaderia');
+  const ordersLeido = await req('/api/orders', { cookie: cookieA });
+  check('leído: pedido muestra read_at en Pedidos',
+    Boolean(ordersLeido.data.orders
+      .find(o => o.id === pedidoLuis.data.order_id).read_at));
+  const antesRemarcar = pushHits.length;
+  const remarcar = await req(
+    '/api/orders/' + pedidoLuis.data.order_id + '/read',
+    { method: 'POST', cookie: cookieA, body: {} });
+  await new Promise(r => setTimeout(r, 400));
+  const chatLuisFinal = await req(
+    '/api/public/panaderia-la-espiga/chat?token=' + luisToken);
+  check('leído: remarcar no duplica aviso ni mensaje',
+    remarcar.data.already === true &&
+    pushHits.length === antesRemarcar &&
+    chatLuisFinal.data.messages
+      .filter(m => /Tu pedido fue leído/.test(m.text)).length === 1);
+  check('leído: interfaz con Marcar leído y estado Leído con hora',
+    appJs.includes('Marcar leído') && appJs.includes('data-read') &&
+    appJs.includes('Leído ${'));
   // Aviso de prueba y desactivar.
   const beforeTest = pushHits.length;
   const testPush = await req('/api/push/test',

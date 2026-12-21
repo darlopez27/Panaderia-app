@@ -167,7 +167,7 @@ async function currentPushSub() {
   const reg = await navigator.serviceWorker.ready;
   return reg.pushManager.getSubscription();
 }
-async function enablePush() {
+async function enablePush(subscribePath, extraBody) {
   // Devuelve texto de error o '' si quedó activado.
   if (!pushSupported()) {
     return isIos() && !isStandalone()
@@ -184,9 +184,10 @@ async function enablePush() {
   let sub = await reg.pushManager.getSubscription();
   if (!sub) sub = await reg.pushManager.subscribe({
     userVisibleOnly: true, applicationServerKey: urlB64ToBytes(public_key) });
-  await api('/api/push/subscribe', { method: 'POST',
-    body: { subscription: sub.toJSON() } });
-  return '';
+  const r = await api(subscribePath || '/api/push/subscribe',
+    { method: 'POST',
+      body: { subscription: sub.toJSON(), ...(extraBody || {}) } });
+  return r && r.token ? r.token : '';
 }
 async function disablePush() {
   const sub = await currentPushSub().catch(() => null);
@@ -322,6 +323,10 @@ async function customerChat(slug) {
             <button class="btn accent" id="chat-enviar">Enviar</button>
           </div>
           <div class="err" id="chat-err"></div>
+          <button class="btn ghost block" id="chat-push">
+            Activar avisos en este teléfono</button>
+          <div class="muted" style="text-align:center">Si los activas, te
+            avisamos aquí cuando la panadería lea tu pedido.</div>
         </div>
       </div>
     </div>`;
@@ -581,8 +586,12 @@ async function customerChat(slug) {
     try {
       const r = await api('/api/public/' + slug + '/order', {
         method: 'POST',
-        body: { ...order },
+        body: { ...order, chat_token: chatToken },
       });
+      if (r.chat_token) {
+        chatToken = r.chat_token;
+        try { localStorage.setItem(chatKey, chatToken); } catch {}
+      }
       say('Pedido recibido. ¡Gracias, ' + order.customer_name + '!\n' +
         'Total: ' + money(r.total) +
         '\nSi necesitas escribirle, toca «Chat con la panadería».');
@@ -698,6 +707,23 @@ async function customerChat(slug) {
   }
   const chatSendBtn = $('#chat-enviar');
   chatSendBtn.onclick = guarded(chatSendBtn, sendChat);
+  const chatPushBtn = $('#chat-push');
+  chatPushBtn.onclick = guarded(chatPushBtn, async () => {
+    try {
+      const r = await enablePush('/api/public/' + slug + '/push/subscribe',
+        { token: chatToken, customer_name: order.customer_name || 'Cliente' });
+      if (r && r.length > 40 && !/^[a-f0-9]{36}$/.test(r)) {
+        $('#chat-err').textContent = r; return;
+      }
+      if (r) {
+        chatToken = r;
+        try { localStorage.setItem(chatKey, chatToken); } catch {}
+      }
+      $('#chat-err').textContent = '';
+      banner('Avisos activados en este teléfono');
+      loadChat();
+    } catch (e) { $('#chat-err').textContent = e.message; }
+  });
   $('#chat-msg').onkeydown = e => {
     if (e.isComposing) return;
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -897,7 +923,7 @@ async function adminApp() {
             beep(1);
             try {
               const err = await enablePush();
-              if (err) { pushStatus.textContent = err; return; }
+              if (err && err.length > 40) { pushStatus.textContent = err; return; }
               banner('Avisos activados en este teléfono');
               drawPush();
             } catch (e) { pushStatus.textContent = e.message; }
@@ -917,7 +943,8 @@ async function adminApp() {
         <div class="row"><span><b>${esc(o.customer_name)}</b>
           <span class="badge b-pendiente">Pendiente</span>
           <span class="badge ${o.payment === 'pagado' ? 'b-pagado' : 'b-debe'}">
-            ${o.payment === 'pagado' ? 'Pagado' : 'Por cobrar'}</span></span>
+            ${o.payment === 'pagado' ? 'Pagado' : 'Por cobrar'}</span>
+          ${o.read_at ? `<span class="badge b-pagado">Leído ${esc(new Date(o.read_at).toLocaleTimeString('es-VE', { hour: 'numeric', minute: '2-digit' }))}</span>` : ''}</span>
           <b>${money(o.total)}</b></div>
         <div class="muted">${o.items.map(i =>
           `${qtyFmt(i.qty)} × ${esc(i.product_name)}`).join(' · ')}</div>
@@ -926,6 +953,7 @@ async function adminApp() {
           ${o.phone ? ' · ' + esc(o.phone) : ''}${o.notes ? ' · ' + esc(o.notes) : ''}
           ${o.payment_method ? ' · ' + esc(o.payment_method) : ''}</div>
         <div class="actions">
+          ${o.read_at ? '' : `<button class="btn accent small" data-read="${o.id}">Marcar leído</button>`}
           <button class="btn ghost small" data-pay="${o.id}">
             ${o.payment === 'pagado' ? 'Marcar por cobrar' : 'Marcar pagado'}</button>
           <button class="btn ghost small" data-edit="${o.id}">Editar</button>
@@ -976,6 +1004,14 @@ async function adminApp() {
     return { html, wire() {
       const box = $('#pedidos-box');
       function wireList() {
+        box.querySelectorAll('[data-read]').forEach(b => {
+          b.onclick = guarded(b, async () => {
+            await api('/api/orders/' + b.dataset.read + '/read',
+              { method: 'POST', body: {} });
+            banner('Pedido marcado como leído: se le avisó al comprador');
+            render();
+          });
+        });
         box.querySelectorAll('[data-pay]').forEach(b => b.onclick = async () => {
           const o = orders.find(x => x.id === Number(b.dataset.pay));
           await api('/api/orders/' + o.id, { method: 'PATCH',
