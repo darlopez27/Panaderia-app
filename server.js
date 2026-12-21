@@ -571,9 +571,12 @@ app.post('/api/logout', (req, res) => {
 // (nadie puede averiguar qué correos están registrados), el enlace
 // nunca se muestra en pantalla y el token vence en 1 hora y sirve
 // una sola vez. El enlace llega por correo solo si el servidor tiene
-// SMTP configurado (SMTP_HOST/PORT/USER/PASS/FROM en el entorno;
-// ver .env.example y README: ejemplo gratuito con Brevo o Gmail con
-// contraseña de aplicación). Sin SMTP la app lo dice en pantalla.
+// correo configurado. Vía principal: API HTTPS de Brevo
+// (BREVO_API_KEY + BREVO_FROM o SMTP_FROM), porque el plan gratuito
+// de Render bloquea los puertos SMTP salientes (25/465/587) y el
+// correo por SMTP nunca sale. Respaldo: SMTP clásico
+// (SMTP_HOST/PORT/USER/PASS/FROM). Ver .env.example y README.
+// Sin correo configurado la app lo dice en pantalla.
 const recoveryAttempts = new Map(); // ip+endpoint -> [timestamps]
 function recoveryRateLimited(req, endpoint) {
   const key = (req.ip || req.socket.remoteAddress || '?') + '|' + endpoint;
@@ -585,6 +588,45 @@ function recoveryRateLimited(req, endpoint) {
 }
 const smtpConfigured = () => Boolean(process.env.SMTP_HOST &&
   process.env.SMTP_USER && process.env.SMTP_PASS);
+// Remitente para Brevo: BREVO_FROM o el SMTP_FROM ya puesto en Render
+// (debe ser el correo verificado como remitente en Brevo).
+const mailFrom = () => (process.env.BREVO_FROM || process.env.SMTP_FROM ||
+  process.env.SMTP_USER || '').trim();
+const brevoConfigured = () => Boolean(process.env.BREVO_API_KEY && mailFrom());
+const emailConfigured = () => brevoConfigured() || smtpConfigured();
+function parseFrom(from) {
+  const m = String(from).match(/^\s*(.*?)\s*<([^>]+)>\s*$/);
+  if (m) return { name: m[1].replace(/^"|"$/g, '') || 'Panadería',
+    email: m[2].trim() };
+  return { name: 'Panadería', email: String(from).trim() };
+}
+// Envío por la API HTTPS de Brevo (fetch nativo, sin dependencias).
+// Sale por el puerto 443, que Render gratuito no bloquea. La clave
+// va solo en el encabezado y nunca se escribe en el registro.
+async function sendBrevoMail(to, subject, text) {
+  try {
+    const r = await fetch(
+      process.env.BREVO_API_URL || 'https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: { 'accept': 'application/json',
+          'api-key': process.env.BREVO_API_KEY,
+          'content-type': 'application/json' },
+        body: JSON.stringify({ sender: parseFrom(mailFrom()),
+          to: [{ email: to }], subject, textContent: text }),
+        signal: AbortSignal.timeout(15000),
+      });
+    if (!r.ok) {
+      const detail = (await r.text().catch(() => '')).slice(0, 300);
+      console.error('Brevo respondió ' + r.status + ' al enviar el ' +
+        'correo de recuperación: ' + detail);
+    }
+    return r.ok;
+  } catch (e) {
+    console.error('No se pudo contactar la API de Brevo: ' +
+      (e && e.message ? e.message : e));
+    return false;
+  }
+}
 function appBaseUrl(req) {
   if (process.env.APP_URL) return process.env.APP_URL.replace(/\/+$/, '');
   const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
@@ -667,6 +709,13 @@ function sendSmtpMail(to, subject, text) {
     sock.on('error', () => { clearTimeout(timer); finish(false); });
   });
 }
+// Brevo API primero; si no está o falla, SMTP como respaldo.
+async function sendRecoveryMail(to, subject, text) {
+  if (brevoConfigured() && await sendBrevoMail(to, subject, text))
+    return true;
+  if (smtpConfigured()) return sendSmtpMail(to, subject, text);
+  return false;
+}
 const GENERIC_RESET_MSG =
   'Si ese correo existe, te enviamos el enlace para crear una clave nueva. Revisa tu bandeja de entrada y el correo no deseado.';
 app.post('/api/forgot-password', wrap(async (req, res) => {
@@ -685,22 +734,22 @@ app.post('/api/forgot-password', wrap(async (req, res) => {
       'INSERT INTO password_resets (bakery_id,token_hash,expires_at,used,created) VALUES (?,?,?,0,?)',
       [rows[0].id, tokenHash, new Date(Date.now() + 3600e3).toISOString(), now()]);
     const link = appBaseUrl(req) + '/restablecer?token=' + token;
-    if (smtpConfigured()) {
-      const sent = await sendSmtpMail(rows[0].email,
+    if (emailConfigured()) {
+      const sent = await sendRecoveryMail(rows[0].email,
         'Recupera tu clave — ' + rows[0].name,
         'Hola. Pediste recuperar la clave de ' + rows[0].name + '.\n\n' +
         'Abre este enlace para crear una clave nueva (vence en 1 hora):\n' +
         link + '\n\nSi no fuiste tú, ignora este correo.');
       if (!sent) console.error('No se pudo enviar el correo de recuperación a ' + rows[0].email);
     } else {
-      // Sin SMTP el enlace no puede llegar al correo. Queda solo en el
-      // registro del servidor (Render → Logs) para el administrador;
-      // nunca se muestra en la pantalla.
-      console.log('RECUPERACION SIN SMTP: enlace para ' + rows[0].email + ' -> ' + link);
+      // Sin correo configurado el enlace no puede llegar al correo.
+      // Queda solo en el registro del servidor (Render → Logs) para
+      // el administrador; nunca se muestra en la pantalla.
+      console.log('RECUPERACION SIN CORREO: enlace para ' + rows[0].email + ' -> ' + link);
     }
   }
   res.json({ ok: true, message: GENERIC_RESET_MSG,
-    email_configured: smtpConfigured() });
+    email_configured: emailConfigured() });
 }));
 app.post('/api/reset-password', wrap(async (req, res) => {
   if (recoveryRateLimited(req, 'reset-password'))

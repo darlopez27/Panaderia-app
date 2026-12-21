@@ -15,9 +15,14 @@ services:
           name: panaderia-db
           property: connectionString
       # Opcionales: Render te pedirá estos valores al aplicar el
-      # Blueprint. Sin SMTP no llega el correo de recuperación;
-      # los avisos push funcionan sin claves (se generan solas).
+      # Blueprint. El correo de recuperación va por la API HTTPS de
+      # Brevo (Render gratuito bloquea los puertos SMTP); SMTP queda
+      # de respaldo. Los avisos push funcionan sin claves.
       - key: APP_URL
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: BREVO_FROM
         sync: false
       - key: SMTP_HOST
         sync: false

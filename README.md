@@ -109,31 +109,54 @@ y al cerrar sesión se quitan de ese teléfono.
 ## Recuperación de contraseña por correo
 
 El enlace de recuperación llega por correo solo si el servidor tiene
-SMTP configurado. Si no lo está, la app lo dice en pantalla («el
+correo configurado. Si no lo está, la app lo dice en pantalla («el
 correo de recuperación todavía no está configurado en el servidor»)
 en vez de prometer un correo que nunca llega.
 
-En Render → tu servicio → **Environment** → **Add Environment
-Variable**, agrega una por una y toca **Save Changes** (ver también
-`.env.example`). Ejemplo gratuito con **Brevo** (brevo.com): crea tu
-cuenta, verifica tu correo remitente y en Settings → SMTP & API
-copia tu clave SMTP.
+**Ojo con Render gratuito:** bloquea los puertos SMTP salientes
+(25/465/587), así que el correo por SMTP (Gmail o Brevo SMTP) nunca
+sale y en Logs se ve «No se pudo enviar el correo de recuperación».
+La vía que sí funciona es la **API HTTPS de Brevo** (puerto 443).
+La app la usa primero si `BREVO_API_KEY` está presente; SMTP queda
+de respaldo para hostings que sí permitan esos puertos.
+
+Pasos exactos:
+
+1. Crea tu cuenta gratuita en **brevo.com** (Sign up free) y
+   confirma el correo de registro.
+2. Verifica tu correo como remitente: en Brevo entra a
+   **Settings → Senders** (remitentes), agrega tu correo (puede ser
+   tu Gmail) y confirma el código que llega a ese correo. Sin
+   remitente verificado, Brevo rechaza el envío.
+3. Entra a **Settings → SMTP & API → API Keys** y toca
+   **Generate a new API key**. Ponle un nombre como «Panadería» y
+   copia la clave en ese momento: solo se muestra una vez. Es la
+   clave API (empieza por `xkeysib-`), **no** la clave SMTP ni la
+   clave de tu cuenta.
+4. En Render → tu servicio **panaderia-app** → **Environment** →
+   **Edit** → **+ Add variable**: agrega `BREVO_API_KEY` con esa
+   clave. Deja `SMTP_FROM` con tu correo verificado (o agrega
+   `BREVO_FROM` si quieres otro remitente) y `APP_URL` con la
+   dirección de la app. Toca **Save, rebuild, and deploy**.
+5. Cuando Render diga **Live**, entra a la app, toca «¿Olvidaste tu
+   contraseña?», escribe tu correo y revisa tu bandeja (y correo no
+   deseado): debe llegar el enlace. Vence en 1 hora y sirve una
+   sola vez.
 
 | Variable | Valor de ejemplo |
 |---|---|
-| `SMTP_HOST` | `smtp-relay.brevo.com` |
-| `SMTP_PORT` | `587` |
-| `SMTP_USER` | tu correo verificado en Brevo |
-| `SMTP_PASS` | tu clave SMTP de Brevo (no tu clave de la cuenta) |
+| `BREVO_API_KEY` | tu clave API de Brevo (`xkeysib-…`) |
 | `SMTP_FROM` | `Panadería <tu-correo-verificado@ejemplo.com>` |
 | `APP_URL` | `https://panaderia-app-2shf.onrender.com` |
 
-Alternativa con Gmail: `SMTP_HOST=smtp.gmail.com`, puerto `587`,
-`SMTP_USER` tu Gmail y `SMTP_PASS` una **contraseña de aplicación**
+Respaldo SMTP (opcional, solo funciona si el hosting permite los
+puertos SMTP; en Render gratuito no): `SMTP_HOST`, `SMTP_PORT`,
+`SMTP_USER` y `SMTP_PASS` — con Brevo serían `smtp-relay.brevo.com`,
+`587`, tu correo verificado y tu clave SMTP; con Gmail,
+`smtp.gmail.com`, `587`, tu Gmail y una **contraseña de aplicación**
 de Google (requiere verificación en 2 pasos; no es tu clave normal).
 Nunca compartas estas claves por chat ni las subas a GitHub: van solo
-en las variables de entorno del hosting. El enlace vence en 1 hora y
-sirve una sola vez.
+en las variables de entorno del hosting.
 
 ## Pasar a hosting pago sin perder datos (antes de vender)
 
@@ -156,8 +179,8 @@ proveedor. Ejemplo con **Railway** (plan Hobby, unos $5/mes):
 3. En el servicio web de Railway → **Variables** pon:
    `DATABASE_URL` referenciando la del Postgres de Railway
    (`${{Postgres.DATABASE_URL}}`), un `SESSION_SECRET` nuevo y largo,
-   `APP_URL` con la dirección nueva, las variables `SMTP_*` de
-   arriba y `VAPID_SUBJECT`. No definas `PORT`.
+   `APP_URL` con la dirección nueva, `BREVO_API_KEY` y `SMTP_FROM`
+   de arriba y `VAPID_SUBJECT`. No definas `PORT`.
 4. Genera el dominio en Railway (Settings → Networking → Generate
    Domain), abre la app, entra con tu cuenta y comprueba que están
    tus productos y pedidos. Activa los avisos en tu teléfono y manda

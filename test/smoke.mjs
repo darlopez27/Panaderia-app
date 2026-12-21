@@ -16,7 +16,8 @@ const server = spawn('node', ['server.js'], {
   env: { ...process.env, PORT: String(port), SQLITE_PATH: dbFile,
     DATABASE_URL: '', RATE_FETCH: 'off', PUSH_ALLOW_HTTP: '1',
     VAPID_PUBLIC_KEY: '', VAPID_PRIVATE_KEY: '', VAPID_SUBJECT: '',
-    SMTP_HOST: '', SMTP_USER: '', SMTP_PASS: '' },
+    SMTP_HOST: '', SMTP_USER: '', SMTP_PASS: '', SMTP_FROM: '',
+    BREVO_API_KEY: '', BREVO_FROM: '', BREVO_API_URL: '' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 let serverLog = '';
@@ -477,6 +478,38 @@ try {
     appJs.includes('msg-cliente') && appJs.includes('msg-panaderia') &&
     cssText.includes('.msg-cliente{background:#dcf8c6') &&
     cssText.includes('.msg-panaderia{background:#ffffff'));
+  check('teclado: Enter confirma y Esc cancela en chat y formularios',
+    appJs.includes('function formKeys(root, onSave, onCancel)') &&
+    appJs.includes("e.key === 'Enter' && !e.shiftKey") &&
+    appJs.includes("e.key === 'Escape'") &&
+    appJs.includes("t.tagName === 'TEXTAREA'") &&
+    appJs.includes('e.isComposing') &&
+    appJs.includes('function guarded(btn, fn)') &&
+    appJs.includes('if (btn.disabled) return;'));
+  check('teclado: chat admin Enter envía y Esc limpia',
+    adminCode.includes('[data-reply-input="${b.dataset.reply}"]') &&
+    adminCode.includes('input.onkeydown') &&
+    adminCode.includes("e.preventDefault(); b.click();") &&
+    adminCode.includes("input.value = ''; input.blur();"));
+  check('teclado: guardar/cancelar con Enter/Esc en pedidos, productos, inventario, cálculo, ajustes y entrada',
+    ['formKeys(box, () => oSaveBtn.click(), render)',
+     'formKeys(form, () => pfSaveBtn.click()',
+     'formKeys(form, () => ivSaveBtn.click()',
+     'formKeys(form, () => cfSaveBtn.click()',
+     'formKeys(app, () => sSaveBtn.click()',
+     'formKeys(app, () => aGoBtn.click()',
+     'formKeys(app, () => rGoBtn.click(), null)',
+     'guarded(oSaveBtn', 'guarded(pfSaveBtn', 'guarded(ivSaveBtn',
+     'guarded(cfSaveBtn'].every(x => appJs.includes(x)));
+  check('teclado: chat del cliente Enter envía y Esc regresa al menú',
+    customerCode.includes("$('#chat-msg').onkeydown") &&
+    customerCode.includes('chatSendBtn.click()') &&
+    customerCode.includes('closeChat()'));
+  check('admin Productos: tocar categoría lleva a agregar producto de esa categoría',
+    adminCode.includes('if (filterCat !== \'Todo\') showForm(null, filterCat);') &&
+    adminCode.includes('function showForm(p, presetCat = null)') &&
+    adminCode.includes('(p ? p.menu_category : presetCat) === c') &&
+    adminCode.includes("$('#pf-name').focus()"));
   check('inventario: sin valores inventados, unidad libre sacos/caja/bulto',
     !appJs.includes('placeholder="25"') && !appJs.includes('placeholder="10"') &&
     ['sacos', 'caja', 'bulto'].every(u => appJs.includes(u)) &&
@@ -498,7 +531,7 @@ try {
   check('recuperar clave: respuesta genérica igual exista o no',
     forgotPass.status === 200 && forgotUnknown.status === 200 &&
     forgotPass.data.message === forgotUnknown.data.message);
-  check('sin SMTP la app lo dice honesto (email_configured=false)',
+  check('sin correo (ni Brevo ni SMTP) la app lo dice honesto (email_configured=false)',
     forgotPass.data.email_configured === false &&
     appJs.includes('el correo de recuperación todavía no está'));
   await new Promise(r => setTimeout(r, 300));
@@ -778,6 +811,7 @@ try {
       SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtpPort),
       SMTP_USER: 'avisos@ejemplo.com', SMTP_PASS: 'clave-de-aplicacion',
       SMTP_FROM: 'Panadería <avisos@ejemplo.com>', SMTP_TLS: 'off',
+      BREVO_API_KEY: '', BREVO_FROM: '', BREVO_API_URL: '',
       APP_URL: 'http://localhost:' + port2 },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -813,6 +847,129 @@ try {
     server2.kill();
     smtpServer.close();
     try { fs.unlinkSync(dbFile2); } catch {}
+  }
+
+  // ---------- Recuperación por API HTTPS de Brevo (vía principal) ----------
+  // Render gratuito bloquea los puertos SMTP; la API sale por HTTPS.
+  // Servidor falso de Brevo que captura la petición, con SMTP también
+  // configurado para probar que la API se usa primero y que si la API
+  // falla se cae al respaldo SMTP.
+  let brevoCapture = null, brevoFail = false;
+  const brevoServer = http.createServer((rq, rs) => {
+    let body = '';
+    rq.on('data', d => { body += d; });
+    rq.on('end', () => {
+      brevoCapture = { method: rq.method, url: rq.url,
+        apiKey: rq.headers['api-key'],
+        json: JSON.parse(body || '{}') };
+      rs.writeHead(brevoFail ? 401 : 201,
+        { 'Content-Type': 'application/json' });
+      rs.end(JSON.stringify(brevoFail
+        ? { code: 'unauthorized', message: 'Key not found' }
+        : { messageId: '<falso@brevo>' }));
+    });
+  });
+  await new Promise(r => brevoServer.listen(0, '127.0.0.1', r));
+  const brevoPort = brevoServer.address().port;
+  smtpCapture = '';
+  const smtpServer2 = net.createServer(sock => {
+    let buf = '', inData = false;
+    sock.write('220 falso ESMTP\r\n');
+    sock.on('data', d => {
+      buf += d.toString('utf8');
+      if (inData) {
+        if (buf.includes('\r\n.\r\n')) {
+          smtpCapture += buf; inData = false; buf = '';
+          sock.write('250 OK\r\n');
+        }
+        return;
+      }
+      let idx;
+      while ((idx = buf.indexOf('\r\n')) >= 0) {
+        const line = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        smtpCapture += line + '\n';
+        if (/^EHLO/.test(line)) sock.write('250 falso\r\n');
+        else if (/^AUTH LOGIN/.test(line)) sock.write('334 VXNlcm5hbWU6\r\n');
+        else if (/^MAIL FROM/.test(line)) sock.write('250 OK\r\n');
+        else if (/^RCPT TO/.test(line)) sock.write('250 OK\r\n');
+        else if (/^DATA/.test(line)) { inData = true; sock.write('354 adelante\r\n'); }
+        else if (/^QUIT/.test(line)) { sock.write('221 adios\r\n'); sock.end(); }
+        else sock.write('334 UGFzc3dvcmQ6\r\n');
+      }
+    });
+  });
+  await new Promise(r => smtpServer2.listen(0, '127.0.0.1', r));
+  const port3 = 3459;
+  const dbFile3 = path.join(os.tmpdir(), 'panaderia-test-brevo-' + Date.now() + '.db');
+  const server3 = spawn('node', ['server.js'], {
+    cwd: path.join(import.meta.dirname, '..'),
+    env: { ...process.env, PORT: String(port3), SQLITE_PATH: dbFile3,
+      DATABASE_URL: '', RATE_FETCH: 'off',
+      BREVO_API_KEY: 'xkeysib-clave-de-prueba',
+      BREVO_API_URL: `http://127.0.0.1:${brevoPort}/v3/smtp/email`,
+      SMTP_HOST: '127.0.0.1',
+      SMTP_PORT: String(smtpServer2.address().port),
+      SMTP_USER: 'avisos@ejemplo.com', SMTP_PASS: 'clave-de-aplicacion',
+      SMTP_FROM: 'Panadería <avisos@ejemplo.com>', SMTP_TLS: 'off',
+      APP_URL: 'http://localhost:' + port3 },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let server3Log = '';
+  server3.stdout.on('data', d => { server3Log += d; });
+  server3.stderr.on('data', d => { server3Log += d; });
+  try {
+    const base3 = 'http://localhost:' + port3;
+    for (let i = 0; i < 50; i++) {
+      try { await fetch(base3 + '/health'); break; }
+      catch { await new Promise(r => setTimeout(r, 200)); }
+    }
+    await fetch(base3 + '/api/register', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Panadería Brevo',
+        email: 'brevo@test.com', password: 'clave123' }) });
+    const forgot3 = await (await fetch(base3 + '/api/forgot-password', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'brevo@test.com' }) })).json();
+    check('Brevo: con API configurada se confirma email_configured',
+      forgot3.email_configured === true);
+    check('Brevo: POST a /v3/smtp/email con api-key y remitente de SMTP_FROM',
+      brevoCapture && brevoCapture.method === 'POST' &&
+      brevoCapture.url === '/v3/smtp/email' &&
+      brevoCapture.apiKey === 'xkeysib-clave-de-prueba' &&
+      brevoCapture.json.sender.email === 'avisos@ejemplo.com' &&
+      brevoCapture.json.sender.name === 'Panadería' &&
+      brevoCapture.json.to[0].email === 'brevo@test.com' &&
+      /Recupera tu clave/.test(brevoCapture.json.subject) &&
+      brevoCapture.json.textContent.includes('/restablecer?token='));
+    check('Brevo: la API se usa primero, SMTP no se toca si la API responde',
+      smtpCapture === '');
+    check('Brevo: la clave API nunca sale en el registro del servidor',
+      !server3Log.includes('xkeysib-clave-de-prueba'));
+    const token3 = (brevoCapture.json.textContent
+      .match(/restablecer\?token=([a-f0-9]+)/) || [])[1];
+    const reset3 = await fetch(base3 + '/api/reset-password', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: token3, password: 'nueva789' }) });
+    check('Brevo: el enlace del correo restablece la clave',
+      reset3.status === 200);
+    // Si la API falla, respaldo SMTP
+    brevoFail = true; smtpCapture = '';
+    await fetch(base3 + '/api/forgot-password', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'brevo@test.com' }) });
+    for (let i = 0; i < 50 && !smtpCapture.includes('restablecer?token='); i++)
+      await new Promise(r => setTimeout(r, 100));
+    check('Brevo: si la API falla, el correo sale por el respaldo SMTP',
+      smtpCapture.includes('RCPT TO:<brevo@test.com>') &&
+      smtpCapture.includes('/restablecer?token='));
+    check('Brevo: el error de la API queda en el registro sin la clave',
+      server3Log.includes('Brevo respondió 401') &&
+      !server3Log.includes('xkeysib-clave-de-prueba'));
+  } finally {
+    server3.kill();
+    brevoServer.close();
+    smtpServer2.close();
+    try { fs.unlinkSync(dbFile3); } catch {}
   }
 
   console.log(`\n${passed} pruebas pasaron` +

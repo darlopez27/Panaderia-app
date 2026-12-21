@@ -69,6 +69,35 @@ async function api(path, opts = {}) {
   if (!r.ok) throw new Error(data.error || 'Error');
   return data;
 }
+// ============ Teclado: Enter confirma, Esc cancela ============
+// En chat y formularios el teclado confirma igual que el mouse:
+// Enter envía/guarda y Esc cancela/cierra. No toca campos
+// multilínea (textarea: Enter es salto de línea), ni botones
+// (Enter/Espacio ya los activa el navegador), ni la composición
+// de acentos (IME). El guardado se protege contra doble envío.
+function formKeys(root, onSave, onCancel) {
+  if (!root) return;
+  root.onkeydown = e => {
+    if (e.isComposing || e.keyCode === 229) return;
+    const t = e.target;
+    if (t && t.tagName === 'TEXTAREA') return;
+    if (e.key === 'Enter' && !e.shiftKey && t && t.tagName === 'INPUT') {
+      e.preventDefault();
+      if (onSave) onSave();
+    } else if (e.key === 'Escape' && onCancel) {
+      e.preventDefault();
+      onCancel();
+    }
+  };
+}
+function guarded(btn, fn) {
+  return async (...args) => {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try { await fn(...args); }
+    finally { btn.disabled = false; }
+  };
+}
 function setSplashName(name) {
   const el = document.getElementById('splash-name');
   if (el && name) el.textContent = name;
@@ -350,7 +379,13 @@ async function customerChat(slug) {
       fn(v);
     };
     $('#chat-send').onclick = go;
-    input.onkeydown = e => { if (e.key === 'Enter') go(); };
+    input.onkeydown = e => {
+      if (e.isComposing) return;
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(); }
+      else if (e.key === 'Escape' && backFn) {
+        e.preventDefault(); controls.innerHTML = ''; backFn();
+      }
+    };
     input.oninput = () => input.classList.remove('field-error');
     scroll();
   }
@@ -661,8 +696,14 @@ async function customerChat(slug) {
       renderChatMessages(r.messages || []);
     } catch (e) { $('#chat-err').textContent = e.message; }
   }
-  $('#chat-enviar').onclick = sendChat;
-  $('#chat-msg').onkeydown = e => { if (e.key === 'Enter') sendChat(); };
+  const chatSendBtn = $('#chat-enviar');
+  chatSendBtn.onclick = guarded(chatSendBtn, sendChat);
+  $('#chat-msg').onkeydown = e => {
+    if (e.isComposing) return;
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault(); chatSendBtn.click();
+    } else if (e.key === 'Escape') { e.preventDefault(); closeChat(); }
+  };
   renderMenu();
 }
 
@@ -971,7 +1012,9 @@ async function adminApp() {
         items.forEach(i => itemsBox.appendChild(itemRow(i)));
         $('#o-add-item').onclick = () => itemsBox.appendChild(itemRow(null));
         $('#o-cancel').onclick = render;
-        $('#o-save').onclick = async () => {
+        const oSaveBtn = $('#o-save');
+        formKeys(box, () => oSaveBtn.click(), render);
+        oSaveBtn.onclick = guarded(oSaveBtn, async () => {
           const items = [...itemsBox.children].map(div => {
             const sel = $('.oi-product', div);
             const opt = sel.options[sel.selectedIndex];
@@ -994,7 +1037,7 @@ async function adminApp() {
             else await api('/api/orders', { method: 'POST', body });
             render();
           } catch (e) { $('#o-err').textContent = e.message; }
-        };
+        });
       }
       wireList();
     } };
@@ -1019,14 +1062,24 @@ async function adminApp() {
         </div>`).join('')
       : '<div class="card muted">Todavía no hay conversaciones. Cuando un cliente pida por el chat, aparece aquí.</div>');
     return { html, wire() {
-      document.querySelectorAll('[data-reply]').forEach(b => b.onclick = async () => {
+      document.querySelectorAll('[data-reply]').forEach(b => {
         const input = document.querySelector(
           `[data-reply-input="${b.dataset.reply}"]`);
-        const text = input.value.trim();
-        if (!text) return;
-        await api('/api/conversations/' + b.dataset.reply + '/reply',
-          { method: 'POST', body: { text } });
-        render();
+        b.onclick = guarded(b, async () => {
+          const text = input.value.trim();
+          if (!text) return;
+          await api('/api/conversations/' + b.dataset.reply + '/reply',
+            { method: 'POST', body: { text } });
+          render();
+        });
+        input.onkeydown = e => {
+          if (e.isComposing) return;
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault(); b.click();
+          } else if (e.key === 'Escape') {
+            e.preventDefault(); input.value = ''; input.blur();
+          }
+        };
       });
       document.querySelectorAll('[data-del-conv]').forEach(b => b.onclick = async () => {
         if (!confirm('¿Eliminar esta conversación?')) return;
@@ -1075,6 +1128,9 @@ async function adminApp() {
             : '<div class="card muted">No hay productos en esta categoría.</div>'}`;
         box.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => {
           filterCat = b.dataset.cat; draw();
+          // Tocar una categoría lleva al apartado de agregar producto
+          // de esa categoría, con la categoría ya seleccionada.
+          if (filterCat !== 'Todo') showForm(null, filterCat);
         });
         const searchInput = $('#p-search');
         searchInput.oninput = () => {
@@ -1084,7 +1140,8 @@ async function adminApp() {
           const again = $('#p-search');
           again.focus(); again.setSelectionRange(pos, pos);
         };
-        $('#p-new').onclick = () => showForm(null);
+        $('#p-new').onclick = () =>
+          showForm(null, filterCat !== 'Todo' ? filterCat : null);
         box.querySelectorAll('[data-stock]').forEach(b => b.onclick = async () => {
           await api('/api/products/' + b.dataset.stock + '/adjust',
             { method: 'POST', body: { delta: Number(b.dataset.delta) } });
@@ -1098,7 +1155,7 @@ async function adminApp() {
           render();
         });
       }
-      function showForm(p) {
+      function showForm(p, presetCat = null) {
         const form = $('#p-form');
         form.innerHTML = `<div class="card">
           <h3>${p ? 'Editar producto' : 'Producto nuevo'}</h3>
@@ -1107,7 +1164,7 @@ async function adminApp() {
             placeholder="Ejemplo: Pan francés">
           <label>Categoría</label>
           <select id="pf-category">${MENU_CATEGORIES.map(c =>
-            `<option ${p && p.menu_category === c ? 'selected' : ''}>${c}</option>`).join('')}
+            `<option ${(p ? p.menu_category : presetCat) === c ? 'selected' : ''}>${c}</option>`).join('')}
           </select>
           <label>Presentación / cómo se vende</label>
           <input id="pf-presentation" value="${esc(p ? p.presentation : '')}"
@@ -1131,9 +1188,13 @@ async function adminApp() {
             <button class="btn ghost" id="pf-cancel">Cancelar</button>
           </div>
           <div class="err" id="pf-err"></div></div>`;
-        form.scrollIntoView({ behavior: 'smooth' });
+        form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        $('#pf-name').focus();
         $('#pf-cancel').onclick = () => { form.innerHTML = ''; };
-        $('#pf-save').onclick = async () => {
+        const pfSaveBtn = $('#pf-save');
+        formKeys(form, () => pfSaveBtn.click(),
+          () => { form.innerHTML = ''; });
+        pfSaveBtn.onclick = guarded(pfSaveBtn, async () => {
           const category = $('#pf-category').value;
           const body = {
             name: $('#pf-name').value.trim(),
@@ -1149,7 +1210,7 @@ async function adminApp() {
             else await api('/api/products', { method: 'POST', body });
             render();
           } catch (e) { $('#pf-err').textContent = e.message; }
-        };
+        });
       }
       draw();
     } };
@@ -1250,9 +1311,13 @@ async function adminApp() {
           </div>
           <div class="err" id="iv-err"></div>
         </div>`;
-        form.scrollIntoView({ behavior: 'smooth' });
+        form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        $('#iv-name').focus();
         $('#iv-cancel').onclick = () => { form.innerHTML = ''; };
-        $('#iv-save').onclick = async () => {
+        const ivSaveBtn = $('#iv-save');
+        formKeys(form, () => ivSaveBtn.click(),
+          () => { form.innerHTML = ''; });
+        ivSaveBtn.onclick = guarded(ivSaveBtn, async () => {
           const body = {
             name: $('#iv-name').value.trim(),
             kind: esMateria ? 'ingrediente' : 'vivere',
@@ -1271,7 +1336,7 @@ async function adminApp() {
             else await api('/api/products', { method: 'POST', body });
             render();
           } catch (e) { $('#iv-err').textContent = e.message; }
-        };
+        });
       }
       draw();
     } };
@@ -1367,8 +1432,12 @@ async function adminApp() {
         $('#cf-cost').oninput = live;
         $('#cf-pct').oninput = live;
         live();
+        $('#cf-name').focus();
         $('#cf-cancel').onclick = () => { form.innerHTML = ''; };
-        $('#cf-save').onclick = async () => {
+        const cfSaveBtn = $('#cf-save');
+        formKeys(form, () => cfSaveBtn.click(),
+          () => { form.innerHTML = ''; });
+        cfSaveBtn.onclick = guarded(cfSaveBtn, async () => {
           const body = {
             name: $('#cf-name').value.trim(),
             category: $('#cf-category').value,
@@ -1380,7 +1449,7 @@ async function adminApp() {
             else await api('/api/calculos', { method: 'POST', body });
             render();
           } catch (e) { $('#cf-err').textContent = e.message; }
-        };
+        });
       }
       draw();
     } };
@@ -1410,7 +1479,10 @@ async function adminApp() {
       </div>
       <button class="btn ghost block" id="logout">Cerrar sesión</button>`;
     return { html, wire() {
-      $('#s-save').onclick = async () => {
+      const sSaveBtn = $('#s-save');
+      formKeys(app, () => sSaveBtn.click(),
+        () => { tab = 'hoy'; render(); });
+      sSaveBtn.onclick = guarded(sSaveBtn, async () => {
         const r = await api('/api/settings', { method: 'PUT', body: {
           name: $('#s-name').value.trim(),
           whatsapp: $('#s-whatsapp').value.trim(),
@@ -1421,7 +1493,7 @@ async function adminApp() {
         RATE_BCV = bakery.rate ? bakery.rate.tasa_bcv : 0;
         $('#s-ok').textContent = 'Ajustes guardados.';
         setTimeout(render, 600);
-      };
+      });
       $('#logout').onclick = async () => {
         await disablePush().catch(() => {});
         await api('/api/logout', { method: 'POST', body: {} }).catch(() => {});
@@ -1469,7 +1541,10 @@ function authScreen() {
     document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
       mode = b.dataset.mode; draw();
     });
-    $('#a-go').onclick = async () => {
+    const aGoBtn = $('#a-go');
+    formKeys(app, () => aGoBtn.click(),
+      () => { if (mode !== 'login') { mode = 'login'; draw(); } });
+    aGoBtn.onclick = guarded(aGoBtn, async () => {
       try {
         if (mode === 'login') {
           await api('/api/login', { method: 'POST', body: {
@@ -1498,7 +1573,7 @@ function authScreen() {
           draw(r.message || '', true);
         }
       } catch (e) { draw(e.message); }
-    };
+    });
   }
   draw();
 }
@@ -1513,11 +1588,13 @@ function resetScreen() {
       <div class="err" id="r-err"></div>
       <button class="btn accent block" id="r-go">Guardar contraseña</button>
     </div></div>`;
-  $('#r-go').onclick = async () => {
+  const rGoBtn = $('#r-go');
+  formKeys(app, () => rGoBtn.click(), null);
+  rGoBtn.onclick = guarded(rGoBtn, async () => {
     try {
       await api('/api/reset-password', { method: 'POST',
         body: { token, password: $('#r-pass').value } });
       location.href = '/';
     } catch (e) { $('#r-err').textContent = e.message; }
-  };
+  });
 }
