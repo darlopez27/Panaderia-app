@@ -122,6 +122,52 @@ function notify(title, body) {
   } catch {}
 }
 
+
+// ============ Avisos push (aunque la app esté cerrada) ============
+const pushSupported = () =>
+  'serviceWorker' in navigator && 'PushManager' in window &&
+  'Notification' in window;
+const isIos = () => /iphone|ipad|ipod/i.test(navigator.userAgent);
+function urlB64ToBytes(str) {
+  const pad = '='.repeat((4 - str.length % 4) % 4);
+  const raw = atob((str + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, c => c.charCodeAt(0));
+}
+async function currentPushSub() {
+  if (!pushSupported()) return null;
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+async function enablePush() {
+  // Devuelve texto de error o '' si quedó activado.
+  if (!pushSupported()) {
+    return isIos() && !isStandalone()
+      ? 'En iPhone primero instala la app: Compartir → Agregar a pantalla de inicio, ábrela desde el icono y vuelve a tocar este botón.'
+      : 'Este navegador no admite avisos push. Prueba con Chrome en Android o con la app instalada.';
+  }
+  const permission = await Notification.requestPermission();
+  if (permission === 'denied')
+    return 'El permiso de notificaciones está bloqueado en este teléfono. Actívalo en los ajustes del navegador para esta página y vuelve a intentarlo.';
+  if (permission !== 'granted')
+    return 'No se concedió el permiso de notificaciones.';
+  const { public_key } = await api('/api/push/public-key');
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) sub = await reg.pushManager.subscribe({
+    userVisibleOnly: true, applicationServerKey: urlB64ToBytes(public_key) });
+  await api('/api/push/subscribe', { method: 'POST',
+    body: { subscription: sub.toJSON() } });
+  return '';
+}
+async function disablePush() {
+  const sub = await currentPushSub().catch(() => null);
+  if (sub) {
+    await api('/api/push/unsubscribe', { method: 'POST',
+      body: { endpoint: sub.endpoint } }).catch(() => {});
+    await sub.unsubscribe().catch(() => {});
+  }
+}
+
 // ============ Instalación como icono ============
 // Una vez instalada, la opción de instalar desaparece: se detecta por
 // modo standalone, el evento appinstalled, las apps relacionadas ya
@@ -349,7 +395,7 @@ async function customerChat(slug) {
       if (reuseData && order.customer_name) summary(); else askName();
     };
   }
-  function renderMenu() {
+  function renderMenu(scrollToProducts = false) {
     const menu = $('#menu');
     if (!products.length) {
       menu.innerHTML = '<div class="card" style="text-align:center">Todavía no hay productos cargados.</div>';
@@ -363,24 +409,31 @@ async function customerChat(slug) {
       </button>`).join('') + '</div>';
     if (selectedCat) {
       const list = products.filter(p => p.menu_category === selectedCat);
-      html += `<div class="cat-head">${categoryIcon(selectedCat, 34)}<h2>${esc(selectedCat)}</h2></div>
-        <div class="grid2">` + list.map(p => `
+      html += `<div class="cat-head" id="cat-products">${categoryIcon(selectedCat, 34)}<h2>${esc(selectedCat)}</h2></div>` +
+        (list.length ? '<div class="grid2">' + list.map(p => `
         <div class="product-card">${categoryIcon(selectedCat, 40)}
           <h3>${esc(p.name)}</h3>
           ${p.presentation ? `<div class="presentation">${esc(p.presentation)}</div>` : ''}
           <div class="price-pill">${p.presentation ? esc(p.presentation) + ' — ' : ''}${money(p.price)}</div>
           ${cartQty(p.id) ? `<div class="in-cart">En tu pedido: ${qtyFmt(cartQty(p.id))}</div>` : ''}
           <button class="btn accent small" data-add="${p.id}">Agregar</button>
-        </div>`).join('') + '</div>' +
+        </div>`).join('') + '</div>'
+        : '<div class="card" style="text-align:center">No hay productos disponibles en esta categoría por ahora.</div>') +
         '<div class="flow-actions">' +
         '<button class="btn back" id="menu-back">← Atrás</button></div>';
     }
     menu.innerHTML = html;
     const menuBack = $('#menu-back');
-    if (menuBack) menuBack.onclick = () => { selectedCat = null; renderMenu(); };
+    if (menuBack) menuBack.onclick = () => {
+      selectedCat = null; renderMenu(); window.scrollTo({ top: 0, behavior: 'smooth' });
+    };
     menu.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => {
-      selectedCat = b.dataset.cat; renderMenu();
+      selectedCat = b.dataset.cat; renderMenu(true);
     });
+    if (scrollToProducts && selectedCat) {
+      const target = $('#cat-products');
+      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
     menu.querySelectorAll('[data-add]').forEach(b => b.onclick = () => {
       const p = products.find(x => x.id === Number(b.dataset.add));
       const found = order.items.find(x => x.product_id === p.id);
@@ -740,23 +793,77 @@ async function adminApp() {
         <div class="link-box">${esc(customerLink())}</div>
         <div class="actions">
           <button class="btn ghost small" id="copy-link">Copiar enlace</button>
-          <button class="btn ghost small" id="enable-alerts">Activar alertas con sonido</button>
         </div>
         <div class="muted" style="margin-top:8px">Compártelo con tus clientes:
           al abrirlo ven el menú, piden por el chat y el pedido llega aquí.</div>
+      </div>
+      <div class="card"><h3>Avisos en este teléfono</h3>
+        <div class="muted" id="push-status">Revisando avisos…</div>
+        <div class="actions" id="push-actions"></div>
+        <div class="muted" style="margin-top:8px">Con los avisos activados te
+          llega una notificación cuando entra un pedido nuevo o un mensaje
+          de chat, aunque la app esté cerrada.</div>
       </div>`;
     return { html, wire() {
       $('#copy-link').onclick = async () => {
         try { await navigator.clipboard.writeText(customerLink()); banner('Enlace copiado'); }
         catch { banner(customerLink()); }
       };
-      $('#enable-alerts').onclick = async () => {
-        beep(1);
-        try {
-          if ('Notification' in window) await Notification.requestPermission();
-        } catch {}
-        banner('Alertas activadas mientras el panel esté abierto');
-      };
+      const pushStatus = $('#push-status');
+      const pushActions = $('#push-actions');
+      async function drawPush() {
+        if (!pushSupported()) {
+          pushStatus.textContent = isIos() && !isStandalone()
+            ? 'En iPhone los avisos funcionan con la app instalada: Compartir → Agregar a pantalla de inicio, y ábrela desde el icono.'
+            : 'Este navegador no admite avisos push.';
+          pushActions.innerHTML = '';
+          return;
+        }
+        if (Notification.permission === 'denied') {
+          pushStatus.textContent =
+            'El permiso de notificaciones está bloqueado en este teléfono. ' +
+            'Actívalo en los ajustes del navegador para esta página.';
+          pushActions.innerHTML = '';
+          return;
+        }
+        const sub = await currentPushSub().catch(() => null);
+        if (sub) {
+          // Sincroniza la suscripción con esta panadería (por si el
+          // teléfono cambió de cuenta o la base se restauró).
+          api('/api/push/subscribe', { method: 'POST',
+            body: { subscription: sub.toJSON() } }).catch(() => {});
+          pushStatus.textContent =
+            'Avisos activados en este teléfono. Te llegarán aunque la app esté cerrada.';
+          pushActions.innerHTML =
+            '<button class="btn ghost small" id="push-test">Probar aviso</button>' +
+            '<button class="btn ghost small" id="push-off">Desactivar avisos</button>';
+          $('#push-test').onclick = async () => {
+            try {
+              await api('/api/push/test', { method: 'POST', body: {} });
+              banner('Aviso de prueba enviado a este teléfono');
+            } catch (e) { banner(e.message); }
+          };
+          $('#push-off').onclick = async () => {
+            await disablePush(); drawPush();
+            banner('Avisos desactivados en este teléfono');
+          };
+        } else {
+          pushStatus.textContent =
+            'Todavía no están activados en este teléfono.';
+          pushActions.innerHTML =
+            '<button class="btn accent small" id="push-on">Activar avisos en este teléfono</button>';
+          $('#push-on').onclick = async () => {
+            beep(1);
+            try {
+              const err = await enablePush();
+              if (err) { pushStatus.textContent = err; return; }
+              banner('Avisos activados en este teléfono');
+              drawPush();
+            } catch (e) { pushStatus.textContent = e.message; }
+          };
+        }
+      }
+      drawPush();
     } };
   }
 
@@ -1316,6 +1423,7 @@ async function adminApp() {
         setTimeout(render, 600);
       };
       $('#logout').onclick = async () => {
+        await disablePush().catch(() => {});
         await api('/api/logout', { method: 'POST', body: {} }).catch(() => {});
         location.reload();
       };
@@ -1375,7 +1483,14 @@ function authScreen() {
         } else if (mode === 'forgotPass') {
           const r = await api('/api/forgot-password', { method: 'POST', body: {
             email: $('#a-email').value.trim() } });
-          draw(r.message || 'Si ese correo existe, te enviamos el enlace.', true);
+          if (r.email_configured === false) {
+            draw('Aviso: el correo de recuperación todavía no está ' +
+              'configurado en el servidor, así que el enlace no puede ' +
+              'llegar a tu correo. Contacta al administrador de la app ' +
+              'para recuperar tu acceso.', false);
+          } else {
+            draw(r.message || 'Si ese correo existe, te enviamos el enlace.', true);
+          }
         } else if (mode === 'forgotEmail') {
           const r = await api('/api/forgot-email', { method: 'POST', body: {
             name: $('#a-name').value.trim(),

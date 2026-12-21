@@ -81,12 +81,22 @@ a{color:var(--accent)}
   padding:16px 10px;cursor:pointer;text-align:center;color:var(--ink);
   box-shadow:0 2px 8px rgba(41,37,36,.04);font-family:inherit}
 .menu-card.on{border-color:var(--accent);outline:1px solid var(--accent)}
-.menu-card b{display:block;font-size:15px;margin-top:6px}
-.menu-card small{color:var(--muted);font-size:12px}
+.menu-card .cat-icon{display:block;margin:0 auto}
+.menu-card b{display:block;font-size:15px;margin-top:6px;text-align:center}
+.menu-card small{display:block;color:var(--muted);font-size:12px;text-align:center}
 .cat-icon{color:var(--accent)}
-.product-card{background:#fff;border:1px solid var(--line);border-radius:14px;
-  padding:14px;text-align:center;box-shadow:0 2px 8px rgba(41,37,36,.04)}
-.product-card h3{font-size:15px;min-height:36px}
+/* Tarjeta de producto: fondo blanco, así que todo el texto va en
+   color oscuro legible (antes el nombre heredaba el color claro del
+   fondo pizarra y se veía blanco sobre blanco). Icono y palabras
+   centrados en la tarjeta. */
+.product-card{background:#fff;color:var(--ink);border:1px solid var(--line);
+  border-radius:14px;padding:14px;text-align:center;
+  box-shadow:0 2px 8px rgba(41,37,36,.04);
+  display:flex;flex-direction:column;align-items:center}
+.product-card .cat-icon{display:block;margin:0 auto}
+.product-card h3{font-size:15px;min-height:36px;color:var(--ink);
+  text-align:center;width:100%;display:flex;align-items:center;
+  justify-content:center;margin-top:6px}
 .price-pill{display:inline-block;background:#faf7f2;color:var(--ink);
   border:1px solid var(--line);border-radius:99px;padding:5px 12px;
   font-weight:700;margin:6px 0 10px;font-size:14px}
@@ -95,7 +105,7 @@ a{color:var(--accent)}
   z-index:5;box-shadow:0 8px 24px rgba(41,37,36,.14)}
 .qty-ctl{display:flex;align-items:center;gap:8px}
 .total-row{font-size:16px}
-.cat-head{display:flex;align-items:center;gap:10px;margin:18px 0 6px}
+.cat-head{display:flex;align-items:center;gap:10px;margin:18px 0 6px;scroll-margin-top:16px}
 .cat-head h2{margin:0}
 
 /* Sub-opciones de Inventario de Insumos */

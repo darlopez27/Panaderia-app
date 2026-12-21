@@ -18,9 +18,16 @@ const SECRET = process.env.SESSION_SECRET || 'cambia-este-secreto-en-render';
 let db;
 if (process.env.DATABASE_URL) {
   const { Pool } = require('pg');
+  const dbUrl = process.env.DATABASE_URL;
+  // SSL: Render/Railway público lo usan; la red interna de Railway
+  // (postgres.railway.internal) y localhost no. PGSSL=off lo apaga y
+  // PGSSL=on lo fuerza, por si el proveedor pago lo pide distinto.
+  const sslOff = process.env.PGSSL === 'off' ||
+    /localhost|127\.0\.0\.1|\.railway\.internal/.test(dbUrl);
   const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: process.env.DATABASE_URL.includes('localhost') ? false : { rejectUnauthorized: false },
+    connectionString: dbUrl,
+    ssl: process.env.PGSSL === 'on' || !sslOff
+      ? { rejectUnauthorized: false } : false,
   });
   db = {
     async run(sql, params = []) {
@@ -114,6 +121,14 @@ async function initDb() {
       created TEXT NOT NULL)`,
     // Cálculo de costo: costo + % de ganancia que el dueño quiere
     // obtener = precio de venta. Lo carga él, producto por producto.
+    // Avisos push (Web Push) del administrador de cada panadería:
+    // una fila por teléfono/navegador suscrito. Tabla nueva, no toca
+    // ningún dato existente.
+    `CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id ${S}, bakery_id INTEGER NOT NULL, endpoint TEXT UNIQUE NOT NULL,
+      p256dh TEXT NOT NULL, auth TEXT NOT NULL,
+      user_agent TEXT DEFAULT '', created TEXT NOT NULL,
+      last_seen TEXT NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS cost_calcs (
       id ${S}, bakery_id INTEGER NOT NULL, name TEXT NOT NULL,
       category TEXT DEFAULT '', cost REAL DEFAULT 0,
@@ -198,6 +213,242 @@ const wrap = (fn) => (req, res) => fn(req, res).catch(e => {
   console.error(e);
   res.status(500).json({ error: 'Error del servidor' });
 });
+// ---------- Avisos push (Web Push con VAPID, sin dependencias) ----------
+// Cuando llega un pedido nuevo o un mensaje de chat del cliente, se
+// envía una notificación push a los teléfonos suscritos del
+// administrador de ESA panadería, aunque la app esté cerrada.
+// Claves VAPID: si están en el entorno (VAPID_PUBLIC_KEY /
+// VAPID_PRIVATE_KEY) se usan esas; si no, se generan una sola vez y
+// quedan guardadas en la base de datos (app_settings), así sobreviven
+// reinicios y la migración a hosting pago. La clave privada nunca se
+// envía al navegador: al cliente solo va la pública.
+const b64url = (buf) => Buffer.from(buf).toString('base64url');
+const fromB64url = (str) => Buffer.from(String(str || ''), 'base64url');
+let vapid = null; // { publicKey, privateKey, subject }
+function vapidFromJwk(x, y, d) {
+  const pub = Buffer.concat([Buffer.from([4]), fromB64url(x), fromB64url(y)]);
+  return {
+    publicKey: b64url(pub),
+    privateJwk: { kty: 'EC', crv: 'P-256', x, y, d },
+  };
+}
+async function initVapid() {
+  const subject = process.env.VAPID_SUBJECT ||
+    (process.env.APP_URL && process.env.APP_URL.startsWith('https://')
+      ? process.env.APP_URL.replace(/\/+$/, '')
+      : 'mailto:administrador@panaderia-app.local');
+  try {
+    if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
+      const pub = fromB64url(process.env.VAPID_PUBLIC_KEY);
+      const d = fromB64url(process.env.VAPID_PRIVATE_KEY);
+      if (pub.length !== 65 || pub[0] !== 4 || d.length !== 32)
+        throw new Error('formato de claves VAPID no válido');
+      vapid = { publicKey: process.env.VAPID_PUBLIC_KEY, subject,
+        privateJwk: { kty: 'EC', crv: 'P-256',
+          x: b64url(pub.subarray(1, 33)), y: b64url(pub.subarray(33, 65)),
+          d: process.env.VAPID_PRIVATE_KEY } };
+    } else {
+      const rows = await db.run(
+        "SELECT v FROM app_settings WHERE k='vapid_keys'");
+      if (rows.length && rows[0].v) {
+        const saved = JSON.parse(rows[0].v);
+        vapid = { ...vapidFromJwk(saved.x, saved.y, saved.d), subject };
+      } else {
+        const { privateKey } = crypto.generateKeyPairSync('ec',
+          { namedCurve: 'P-256' });
+        const jwk = privateKey.export({ format: 'jwk' });
+        await db.run(
+          "INSERT INTO app_settings (k,v) VALUES ('vapid_keys',?) " +
+          'ON CONFLICT(k) DO NOTHING',
+          [JSON.stringify({ x: jwk.x, y: jwk.y, d: jwk.d })]);
+        // Releer: si otra instancia ganó la carrera, se usa la guardada.
+        const again = await db.run(
+          "SELECT v FROM app_settings WHERE k='vapid_keys'");
+        const saved = JSON.parse(again[0].v);
+        vapid = { ...vapidFromJwk(saved.x, saved.y, saved.d), subject };
+      }
+    }
+    // Comprobar que la privada firma (si no, push queda apagado y se
+    // avisa en el registro; la app sigue funcionando igual).
+    crypto.sign('sha256', Buffer.from('prueba'),
+      { key: crypto.createPrivateKey({ key: vapid.privateJwk, format: 'jwk' }),
+        dsaEncoding: 'ieee-p1363' });
+  } catch (e) {
+    console.error('Avisos push apagados: claves VAPID no válidas (' +
+      e.message + '). Revisa VAPID_PUBLIC_KEY/VAPID_PRIVATE_KEY.');
+    vapid = null;
+  }
+}
+function vapidJwt(endpoint) {
+  const aud = new URL(endpoint).origin;
+  const header = b64url(JSON.stringify({ typ: 'JWT', alg: 'ES256' }));
+  const claims = b64url(JSON.stringify({
+    aud, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: vapid.subject }));
+  const data = header + '.' + claims;
+  const sig = crypto.sign('sha256', Buffer.from(data),
+    { key: crypto.createPrivateKey({ key: vapid.privateJwk, format: 'jwk' }),
+      dsaEncoding: 'ieee-p1363' });
+  return data + '.' + b64url(sig);
+}
+// HKDF (RFC 5869) con SHA-256, como pide Web Push (RFC 8291/8188).
+function hkdf(salt, ikm, info, length) {
+  const prk = crypto.createHmac('sha256', salt).update(ikm).digest();
+  let out = Buffer.alloc(0), t = Buffer.alloc(0);
+  for (let i = 1; out.length < length; i++) {
+    t = crypto.createHmac('sha256', prk)
+      .update(Buffer.concat([t, info, Buffer.from([i])])).digest();
+    out = Buffer.concat([out, t]);
+  }
+  return out.subarray(0, length);
+}
+// Cifra el aviso para un teléfono (content-encoding aes128gcm).
+function encryptPushPayload(sub, payloadText) {
+  const uaPublic = fromB64url(sub.p256dh);
+  const authSecret = fromB64url(sub.auth);
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.generateKeys();
+  const asPublic = ecdh.getPublicKey(null, 'uncompressed');
+  const shared = ecdh.computeSecret(uaPublic);
+  const keyInfo = Buffer.concat([
+    Buffer.from('WebPush: info\0', 'utf8'), uaPublic, asPublic]);
+  const ikm = hkdf(authSecret, shared, keyInfo, 32);
+  const salt = crypto.randomBytes(16);
+  const cek = hkdf(salt, ikm,
+    Buffer.from('Content-Encoding: aes128gcm\0', 'utf8'), 16);
+  const nonce = hkdf(salt, ikm,
+    Buffer.from('Content-Encoding: nonce\0', 'utf8'), 12);
+  const cipher = crypto.createCipheriv('aes-128-gcm', cek, nonce);
+  const plain = Buffer.concat(
+    [Buffer.from(payloadText, 'utf8'), Buffer.from([2])]);
+  const ciphertext = Buffer.concat(
+    [cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
+  const rs = Buffer.alloc(4); rs.writeUInt32BE(4096);
+  return Buffer.concat(
+    [salt, rs, Buffer.from([asPublic.length]), asPublic, ciphertext]);
+}
+async function sendOnePush(sub, payloadText) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10000);
+  try {
+    const r = await fetch(sub.endpoint, {
+      method: 'POST', signal: ctrl.signal,
+      headers: {
+        Authorization: 'vapid t=' + vapidJwt(sub.endpoint) +
+          ', k=' + vapid.publicKey,
+        'Content-Encoding': 'aes128gcm',
+        'Content-Type': 'application/octet-stream',
+        TTL: '86400', Urgency: 'high',
+      },
+      body: encryptPushPayload(sub, payloadText),
+    });
+    return r.status;
+  } finally { clearTimeout(timer); }
+}
+// Envía a todos los teléfonos de una panadería. No bloquea la
+// respuesta al cliente; las suscripciones vencidas (404/410) se
+// borran solas. Nunca lanza: un fallo de push no tumba un pedido.
+function notifyBakeryPush(bakeryId, payload) {
+  if (!vapid) return Promise.resolve(0);
+  const text = JSON.stringify(payload);
+  return (async () => {
+    const subs = await db.run(
+      'SELECT * FROM push_subscriptions WHERE bakery_id=?', [bakeryId]);
+    let sent = 0;
+    await Promise.all(subs.map(async (sub) => {
+      try {
+        const status = await sendOnePush(sub, text);
+        if (status === 404 || status === 410) {
+          await db.run('DELETE FROM push_subscriptions WHERE id=?', [sub.id]);
+        } else if (status >= 200 && status < 300) sent++;
+        else console.error('Push rechazado (' + status + ') para la panadería ' + bakeryId);
+      } catch (e) {
+        console.error('No se pudo enviar el aviso push:', e.message);
+      }
+    }));
+    return sent;
+  })().catch(e => {
+    console.error('Error enviando avisos push:', e.message);
+    return 0;
+  });
+}
+function validPushEndpoint(endpoint) {
+  let u;
+  try { u = new URL(String(endpoint || '')); } catch { return false; }
+  if (u.protocol === 'https:') {
+    // Nada de direcciones internas: el servidor solo habla con los
+    // servicios push públicos (Google, Apple, Mozilla…).
+    return !/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\])/
+      .test(u.hostname);
+  }
+  // http solo para las pruebas locales (PUSH_ALLOW_HTTP=1, nunca en
+  // el servidor real).
+  return u.protocol === 'http:' && process.env.PUSH_ALLOW_HTTP === '1';
+}
+app.get('/api/push/public-key', auth, (req, res) => {
+  if (!vapid)
+    return res.status(503).json({ error: 'Los avisos push no están configurados en el servidor' });
+  res.json({ public_key: vapid.publicKey });
+});
+app.get('/api/push/status', auth, wrap(async (req, res) => {
+  const rows = await db.run(
+    'SELECT COUNT(*) AS n FROM push_subscriptions WHERE bakery_id=?',
+    [req.bakeryId]);
+  let mine = false;
+  if (req.query.endpoint) {
+    const r = await db.run(
+      'SELECT id FROM push_subscriptions WHERE bakery_id=? AND endpoint=?',
+      [req.bakeryId, String(req.query.endpoint)]);
+    mine = r.length > 0;
+  }
+  res.json({ configured: Boolean(vapid),
+    devices: Number(rows[0].n), this_device: mine });
+}));
+app.post('/api/push/subscribe', auth, wrap(async (req, res) => {
+  const sub = (req.body || {}).subscription || req.body || {};
+  const keys = sub.keys || {};
+  const p256dh = fromB64url(keys.p256dh);
+  const authSecret = fromB64url(keys.auth);
+  if (!validPushEndpoint(sub.endpoint) || p256dh.length !== 65 ||
+      p256dh[0] !== 4 || authSecret.length < 16)
+    return res.status(400).json({ error: 'Suscripción de avisos no válida' });
+  // Un mismo teléfono que cambia de cuenta pasa a la panadería nueva.
+  await db.run(
+    `INSERT INTO push_subscriptions
+       (bakery_id,endpoint,p256dh,auth,user_agent,created,last_seen)
+     VALUES (?,?,?,?,?,?,?)
+     ON CONFLICT(endpoint) DO UPDATE SET bakery_id=excluded.bakery_id,
+       p256dh=excluded.p256dh, auth=excluded.auth,
+       user_agent=excluded.user_agent, last_seen=excluded.last_seen`,
+    [req.bakeryId, String(sub.endpoint), String(keys.p256dh),
+     String(keys.auth),
+     String(req.headers['user-agent'] || '').slice(0, 200), now(), now()]);
+  res.json({ ok: true });
+}));
+app.post('/api/push/unsubscribe', auth, wrap(async (req, res) => {
+  const endpoint = String((req.body || {}).endpoint || '');
+  if (endpoint)
+    await db.run(
+      'DELETE FROM push_subscriptions WHERE bakery_id=? AND endpoint=?',
+      [req.bakeryId, endpoint]);
+  res.json({ ok: true });
+}));
+app.post('/api/push/test', auth, wrap(async (req, res) => {
+  const bakery = await getBakery(req.bakeryId);
+  const sent = await notifyBakeryPush(req.bakeryId, {
+    title: bakery ? bakery.name : 'Panadería',
+    body: 'Aviso de prueba: así te llegarán los pedidos y mensajes nuevos.',
+    url: '/', tag: 'prueba',
+  });
+  if (!sent)
+    return res.status(400).json({
+      error: 'No hay ningún teléfono con avisos activados todavía' });
+  res.json({ ok: true, sent });
+}));
+app.get('/health', wrap(async (req, res) => {
+  await db.run('SELECT 1');
+  res.json({ ok: true });
+}));
+
 // ---------- Tasa del dólar: BCV oficial automática ----------
 // Fuente pública: dolarapi.com Venezuela (oficial = BCV, paralelo =
 // variante). Se actualiza al arrancar y cada 6 horas; la última tasa
@@ -320,7 +571,9 @@ app.post('/api/logout', (req, res) => {
 // (nadie puede averiguar qué correos están registrados), el enlace
 // nunca se muestra en pantalla y el token vence en 1 hora y sirve
 // una sola vez. El enlace llega por correo solo si el servidor tiene
-// SMTP configurado (SMTP_HOST/PORT/USER/PASS/FROM en el entorno).
+// SMTP configurado (SMTP_HOST/PORT/USER/PASS/FROM en el entorno;
+// ver .env.example y README: ejemplo gratuito con Brevo o Gmail con
+// contraseña de aplicación). Sin SMTP la app lo dice en pantalla.
 const recoveryAttempts = new Map(); // ip+endpoint -> [timestamps]
 function recoveryRateLimited(req, endpoint) {
   const key = (req.ip || req.socket.remoteAddress || '?') + '|' + endpoint;
@@ -347,6 +600,9 @@ function sendSmtpMail(to, subject, text) {
     const user = process.env.SMTP_USER;
     const pass = process.env.SMTP_PASS;
     const from = process.env.SMTP_FROM || user;
+    const fromAddr = (from.match(/<([^>]+)>/) || [null, from])[1].trim();
+    const subjectEnc = /^[ -~]*$/.test(subject) ? subject
+      : '=?UTF-8?B?' + Buffer.from(subject, 'utf8').toString('base64') + '?=';
     let sock = port === 465
       ? tls.connect({ host, port, servername: host })
       : net.connect({ host, port });
@@ -376,14 +632,19 @@ function sendSmtpMail(to, subject, text) {
       () => send('AUTH LOGIN'),
       () => send(Buffer.from(user).toString('base64')),
       () => send(Buffer.from(pass).toString('base64')),
-      () => send('MAIL FROM:<' + from + '>'),
+      () => send('MAIL FROM:<' + fromAddr + '>'),
       () => send('RCPT TO:<' + to + '>'),
       () => send('DATA'),
       () => {
         send('From: ' + from);
         send('To: ' + to);
-        send('Subject: ' + subject);
+        send('Subject: ' + subjectEnc);
+        send('Date: ' + new Date().toUTCString());
+        send('Message-ID: <' + crypto.randomBytes(12).toString('hex') +
+          '@panaderia-app>');
+        send('MIME-Version: 1.0');
         send('Content-Type: text/plain; charset=utf-8');
+        send('Content-Transfer-Encoding: 8bit');
         send('');
         for (const line of text.split('\n'))
           send(line.startsWith('.') ? '.' + line : line);
@@ -1377,6 +1638,13 @@ app.post('/api/public/:slug/order', wrap(async (req, res) => {
   // vive en su página aparte (ver /api/public/:slug/chat).
   const bk = await getBakery(bakeryId);
   const rate = effectiveRates(bk).tasa_bcv;
+  notifyBakeryPush(bakeryId, {
+    title: 'Pedido nuevo — ' + (bk ? bk.name : 'Panadería'),
+    body: (o.customer_name + ' · ' +
+      items.map(i => i.qty + ' × ' + i.name).join(', ') +
+      ' · $' + total.toFixed(2)).slice(0, 180),
+    url: '/', tag: 'pedido-' + orderId,
+  });
   res.json({ ok: true, order_id: orderId, total, total_bs: total * rate, rate, token,
     payment_method: o.payment_method, warnings });
 }));
@@ -1427,6 +1695,12 @@ app.post('/api/public/:slug/chat', wrap(async (req, res) => {
   }
   await db.run('INSERT INTO messages (conversation_id,sender,text,created) VALUES (?,?,?,?)',
     [conv.id, 'cliente', text, now()]);
+  const bkChat = await getBakery(bakeryId);
+  notifyBakeryPush(bakeryId, {
+    title: 'Mensaje nuevo — ' + (bkChat ? bkChat.name : 'Panadería'),
+    body: (conv.customer_name + ': ' + text).slice(0, 180),
+    url: '/', tag: 'chat-' + conv.id,
+  });
   res.json({ ok: true, token: conv.token,
     messages: await chatMessages(conv.id) });
 }));
@@ -1484,6 +1758,7 @@ app.get('/*splat', (req, res) => {
 });
 
 initDb().then(async () => {
+  await initVapid();
   await loadSavedRate();
   fetchRate();
   setInterval(fetchRate, 3600e3); // tasa BCV del día, revisa cada hora

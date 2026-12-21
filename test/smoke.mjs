@@ -2,7 +2,10 @@
 // App simple y elegante: Hoy, Pedidos, Chat, Productos, Inventario
 // (Materia prima y Productos de venta, alerta solo al mínimo).
 import { spawn } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
+import http from 'http';
+import net from 'net';
 import os from 'os';
 import path from 'path';
 
@@ -11,7 +14,8 @@ const dbFile = path.join(os.tmpdir(), 'panaderia-test-' + Date.now() + '.db');
 const server = spawn('node', ['server.js'], {
   cwd: path.join(import.meta.dirname, '..'),
   env: { ...process.env, PORT: String(port), SQLITE_PATH: dbFile,
-    DATABASE_URL: '', RATE_FETCH: 'off',
+    DATABASE_URL: '', RATE_FETCH: 'off', PUSH_ALLOW_HTTP: '1',
+    VAPID_PUBLIC_KEY: '', VAPID_PRIVATE_KEY: '', VAPID_SUBJECT: '',
     SMTP_HOST: '', SMTP_USER: '', SMTP_PASS: '' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
@@ -414,6 +418,17 @@ try {
   const css = await (await fetch(base + '/styles.css')).text();
   check('CSS: [hidden] manda sobre .btn (causa del botón que no desaparecía)',
     css.includes('[hidden]{display:none!important}'));
+  check('CSS: nombre del producto legible y centrado en su tarjeta blanca',
+    /\.product-card\{[^}]*color:var\(--ink\)/.test(css) &&
+    /\.product-card h3\{[^}]*color:var\(--ink\)[^}]*text-align:center/.test(css) &&
+    /\.product-card \.cat-icon\{[^}]*margin:0 auto/.test(css));
+  check('cliente: tocar categoría lleva directo a sus productos disponibles',
+    customerCode.includes('selectedCat = b.dataset.cat; renderMenu(true)') &&
+    customerCode.includes('id="cat-products"') &&
+    customerCode.includes("$('#cat-products')") &&
+    customerCode.includes("scrollIntoView({ behavior: 'smooth', block: 'start' })") &&
+    customerCode.includes('products.filter(p => p.menu_category === selectedCat)') &&
+    customerCode.includes('No hay productos disponibles en esta categoría por ahora.'));
   const manifest = await (await fetch(
     base + '/p/panaderia-la-espiga/manifest.webmanifest')).json();
   check('manifiesto del cliente abre su menú y detecta instalación',
@@ -483,6 +498,9 @@ try {
   check('recuperar clave: respuesta genérica igual exista o no',
     forgotPass.status === 200 && forgotUnknown.status === 200 &&
     forgotPass.data.message === forgotUnknown.data.message);
+  check('sin SMTP la app lo dice honesto (email_configured=false)',
+    forgotPass.data.email_configured === false &&
+    appJs.includes('el correo de recuperación todavía no está'));
   await new Promise(r => setTimeout(r, 300));
   const tokenMatch = serverLog.match(/restablecer\?token=([a-f0-9]+)/);
   check('enlace de recuperación generado', Boolean(tokenMatch));
@@ -546,6 +564,256 @@ try {
     usarCalcB.status === 404 && delCalcB.status === 404);
   const noAuth = await req('/api/orders');
   check('sin sesión no se puede entrar', noAuth.status === 401);
+
+  // ---------- Avisos push (Web Push con VAPID) ----------
+  // Servicio push falso: captura lo que el servidor envía a cada
+  // teléfono. /gone responde 410 (suscripción vencida).
+  const pushHits = [];
+  const pushServer = http.createServer((rq, rs) => {
+    const chunks = [];
+    rq.on('data', c => chunks.push(c));
+    rq.on('end', () => {
+      pushHits.push({ path: rq.url, headers: rq.headers,
+        body: Buffer.concat(chunks) });
+      rs.writeHead(rq.url === '/gone' ? 410 : 201); rs.end();
+    });
+  });
+  await new Promise(r => pushServer.listen(0, '127.0.0.1', r));
+  const pushBase = 'http://127.0.0.1:' + pushServer.address().port;
+  const makeSub = (path) => {
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('ec',
+      { namedCurve: 'P-256' });
+    const jwk = publicKey.export({ format: 'jwk' });
+    const pub = Buffer.concat([Buffer.from([4]),
+      Buffer.from(jwk.x, 'base64url'), Buffer.from(jwk.y, 'base64url')]);
+    const auth = crypto.randomBytes(16);
+    return { privateKey, pub, auth,
+      subscription: { endpoint: pushBase + path,
+        keys: { p256dh: pub.toString('base64url'),
+          auth: auth.toString('base64url') } } };
+  };
+  // Descifra el aviso como lo haría el teléfono (RFC 8291/8188).
+  const hkdfTest = (salt, ikm, info, len) => {
+    const prk = crypto.createHmac('sha256', salt).update(ikm).digest();
+    let out = Buffer.alloc(0), t = Buffer.alloc(0);
+    for (let i = 1; out.length < len; i++) {
+      t = crypto.createHmac('sha256', prk)
+        .update(Buffer.concat([t, info, Buffer.from([i])])).digest();
+      out = Buffer.concat([out, t]);
+    }
+    return out.subarray(0, len);
+  };
+  const decryptPush = (sub, body) => {
+    const salt = body.subarray(0, 16);
+    const idlen = body[20];
+    const asPublic = body.subarray(21, 21 + idlen);
+    const ciphertext = body.subarray(21 + idlen);
+    const ecdh = crypto.createECDH('prime256v1');
+    ecdh.setPrivateKey(sub.privateKey.export({ format: 'jwk' }).d
+      ? Buffer.from(sub.privateKey.export({ format: 'jwk' }).d, 'base64url')
+      : null);
+    const shared = ecdh.computeSecret(asPublic);
+    const ikm = hkdfTest(sub.auth, shared, Buffer.concat([
+      Buffer.from('WebPush: info\0'), sub.pub, asPublic]), 32);
+    const cek = hkdfTest(salt, ikm,
+      Buffer.from('Content-Encoding: aes128gcm\0'), 16);
+    const nonce = hkdfTest(salt, ikm,
+      Buffer.from('Content-Encoding: nonce\0'), 12);
+    const decipher = crypto.createDecipheriv('aes-128-gcm', cek, nonce);
+    decipher.setAuthTag(ciphertext.subarray(ciphertext.length - 16));
+    const plain = Buffer.concat([
+      decipher.update(ciphertext.subarray(0, ciphertext.length - 16)),
+      decipher.final()]);
+    return JSON.parse(plain.subarray(0, plain.length - 1).toString('utf8'));
+  };
+  const waitPush = async (n) => {
+    for (let i = 0; i < 50 && pushHits.length < n; i++)
+      await new Promise(r => setTimeout(r, 100));
+    return pushHits.length;
+  };
+  const pubKeyRes = await req('/api/push/public-key', { cookie: cookieA });
+  check('push: clave pública VAPID autogenerada, sin exponer la privada',
+    pubKeyRes.status === 200 &&
+    Buffer.from(pubKeyRes.data.public_key, 'base64url').length === 65 &&
+    !JSON.stringify(pubKeyRes.data).includes('private'));
+  const pubKeyNoAuth = await req('/api/push/public-key');
+  check('push: sin sesión no se entrega la clave', pubKeyNoAuth.status === 401);
+  const subA = makeSub('/telefono-a');
+  const subGone = makeSub('/gone');
+  const subB = makeSub('/telefono-b');
+  const badSub = await req('/api/push/subscribe', { method: 'POST',
+    cookie: cookieA, body: { subscription: { endpoint: 'https://x',
+      keys: { p256dh: 'AAAA', auth: 'AAAA' } } } });
+  check('push: suscripción inválida se rechaza', badSub.status === 400);
+  await req('/api/push/subscribe', { method: 'POST', cookie: cookieA,
+    body: { subscription: subA.subscription } });
+  await req('/api/push/subscribe', { method: 'POST', cookie: cookieA,
+    body: { subscription: subGone.subscription } });
+  await req('/api/push/subscribe', { method: 'POST', cookie: cookieB,
+    body: { subscription: subB.subscription } });
+  const statusA = await req('/api/push/status?endpoint=' +
+    encodeURIComponent(subA.subscription.endpoint), { cookie: cookieA });
+  check('push: suscripciones guardadas por negocio (A tiene 2)',
+    statusA.data.configured === true && statusA.data.devices === 2 &&
+    statusA.data.this_device === true);
+  // Pedido nuevo en A: aviso solo a los teléfonos de A, no al de B.
+  await req('/api/public/panaderia-la-espiga/order', { method: 'POST',
+    body: { customer_name: 'Luis', fulfillment: 'retiro', date: 'mañana',
+      time: '09:00', payment_method: 'Pago móvil',
+      items: [{ product_id: prod.data.id, qty: 1 }] } });
+  await waitPush(2);
+  check('push: pedido nuevo avisa a A y no a B (aislamiento)',
+    pushHits.length === 2 &&
+    pushHits.some(h => h.path === '/telefono-a') &&
+    !pushHits.some(h => h.path === '/telefono-b'));
+  const orderHit = pushHits.find(h => h.path === '/telefono-a');
+  const orderPayload = decryptPush(subA, orderHit.body);
+  check('push: aviso de pedido descifrable con cliente y total',
+    /Pedido nuevo/.test(orderPayload.title) &&
+    orderPayload.body.includes('Luis'));
+  check('push: cabeceras Web Push correctas (aes128gcm, TTL, urgencia)',
+    orderHit.headers['content-encoding'] === 'aes128gcm' &&
+    orderHit.headers.ttl === '86400' &&
+    orderHit.headers.urgency === 'high');
+  // Firma VAPID válida contra la clave pública entregada.
+  const authHeader = orderHit.headers.authorization || '';
+  const jwt = (authHeader.match(/t=([^,]+)/) || [])[1] || '';
+  const [jh, jc, js] = jwt.split('.');
+  const claims = JSON.parse(Buffer.from(jc, 'base64url').toString());
+  const vapidPubRaw = Buffer.from(pubKeyRes.data.public_key, 'base64url');
+  const vapidPubKey = crypto.createPublicKey({ format: 'jwk', key: {
+    kty: 'EC', crv: 'P-256',
+    x: vapidPubRaw.subarray(1, 33).toString('base64url'),
+    y: vapidPubRaw.subarray(33, 65).toString('base64url') } });
+  check('push: JWT VAPID firmado y con audiencia del servicio push',
+    crypto.verify('sha256', Buffer.from(jh + '.' + jc),
+      { key: vapidPubKey, dsaEncoding: 'ieee-p1363' },
+      Buffer.from(js, 'base64url')) &&
+    claims.aud === pushBase && claims.exp > Date.now() / 1000);
+  // La suscripción vencida (410) se limpió sola.
+  await new Promise(r => setTimeout(r, 200));
+  const statusA2 = await req('/api/push/status', { cookie: cookieA });
+  check('push: suscripción vencida (410) eliminada automáticamente',
+    statusA2.data.devices === 1);
+  // Mensaje de chat del cliente: aviso a A.
+  const beforeChat = pushHits.length;
+  await req('/api/public/panaderia-la-espiga/chat', { method: 'POST',
+    body: { customer_name: 'Luis', text: '¿Queda pan campesino?' } });
+  await waitPush(beforeChat + 1);
+  const chatHit = pushHits[pushHits.length - 1];
+  const chatPayload = decryptPush(subA, chatHit.body);
+  check('push: mensaje de chat avisa a la panadería correcta',
+    chatHit.path === '/telefono-a' &&
+    /Mensaje nuevo/.test(chatPayload.title) &&
+    chatPayload.body.includes('pan campesino'));
+  // Aviso de prueba y desactivar.
+  const beforeTest = pushHits.length;
+  const testPush = await req('/api/push/test',
+    { method: 'POST', cookie: cookieA, body: {} });
+  await waitPush(beforeTest + 1);
+  check('push: aviso de prueba llega al teléfono de A',
+    testPush.status === 200 && testPush.data.sent === 1 &&
+    pushHits[pushHits.length - 1].path === '/telefono-a');
+  await req('/api/push/unsubscribe', { method: 'POST', cookie: cookieB,
+    body: { endpoint: subB.subscription.endpoint } });
+  const statusB = await req('/api/push/status', { cookie: cookieB });
+  check('push: desactivar quita la suscripción de B',
+    statusB.data.devices === 0);
+  const testSinTelefonos = await req('/api/push/test',
+    { method: 'POST', cookie: cookieB, body: {} });
+  check('push: prueba sin teléfonos avisa honesto',
+    testSinTelefonos.status === 400);
+  check('push: interfaz con botón claro y permiso denegado explicado',
+    appJs.includes('Activar avisos en este teléfono') &&
+    appJs.includes('Avisos en este teléfono') &&
+    appJs.includes('permiso de notificaciones está bloqueado') &&
+    appJs.includes('Agregar a pantalla de inicio'));
+  const swText = await (await fetch(base + '/sw.js')).text();
+  check('push: service worker muestra el aviso y abre la app al tocarlo',
+    swText.includes("addEventListener('push'") &&
+    swText.includes('showNotification') &&
+    swText.includes('notificationclick'));
+  const health = await req('/health');
+  check('hosting pago: /health responde para el chequeo del proveedor',
+    health.status === 200 && health.data.ok === true);
+  pushServer.close();
+
+  // ---------- Recuperación por correo con SMTP de verdad ----------
+  // Servidor SMTP falso que captura el correo enviado.
+  let smtpCapture = '';
+  const smtpServer = net.createServer(sock => {
+    let buf = '', inData = false;
+    sock.write('220 falso ESMTP\r\n');
+    sock.on('data', d => {
+      buf += d.toString('utf8');
+      if (inData) {
+        if (buf.includes('\r\n.\r\n')) {
+          smtpCapture += buf; inData = false; buf = '';
+          sock.write('250 OK\r\n');
+        }
+        return;
+      }
+      let idx;
+      while ((idx = buf.indexOf('\r\n')) >= 0) {
+        const line = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        smtpCapture += line + '\n';
+        if (/^EHLO/.test(line)) sock.write('250 falso\r\n');
+        else if (/^AUTH LOGIN/.test(line)) sock.write('334 VXNlcm5hbWU6\r\n');
+        else if (/^MAIL FROM/.test(line)) sock.write('250 OK\r\n');
+        else if (/^RCPT TO/.test(line)) sock.write('250 OK\r\n');
+        else if (/^DATA/.test(line)) { inData = true; sock.write('354 adelante\r\n'); }
+        else if (/^QUIT/.test(line)) { sock.write('221 adios\r\n'); sock.end(); }
+        else sock.write('334 UGFzc3dvcmQ6\r\n'); // usuario/clave en base64
+      }
+    });
+  });
+  await new Promise(r => smtpServer.listen(0, '127.0.0.1', r));
+  const smtpPort = smtpServer.address().port;
+  const port2 = 3458;
+  const dbFile2 = path.join(os.tmpdir(), 'panaderia-test-smtp-' + Date.now() + '.db');
+  const server2 = spawn('node', ['server.js'], {
+    cwd: path.join(import.meta.dirname, '..'),
+    env: { ...process.env, PORT: String(port2), SQLITE_PATH: dbFile2,
+      DATABASE_URL: '', RATE_FETCH: 'off',
+      SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtpPort),
+      SMTP_USER: 'avisos@ejemplo.com', SMTP_PASS: 'clave-de-aplicacion',
+      SMTP_FROM: 'Panadería <avisos@ejemplo.com>', SMTP_TLS: 'off',
+      APP_URL: 'http://localhost:' + port2 },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    const base2 = 'http://localhost:' + port2;
+    for (let i = 0; i < 50; i++) {
+      try { await fetch(base2 + '/health'); break; }
+      catch { await new Promise(r => setTimeout(r, 200)); }
+    }
+    await fetch(base2 + '/api/register', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Panadería Correo',
+        email: 'correo@test.com', password: 'clave123' }) });
+    const forgot2 = await (await fetch(base2 + '/api/forgot-password', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'correo@test.com' }) })).json();
+    check('SMTP: con correo configurado se confirma email_configured',
+      forgot2.email_configured === true);
+    for (let i = 0; i < 50 && !smtpCapture.includes('restablecer?token='); i++)
+      await new Promise(r => setTimeout(r, 100));
+    check('SMTP: el correo sale con enlace, remitente y asunto codificado',
+      smtpCapture.includes('MAIL FROM:<avisos@ejemplo.com>') &&
+      smtpCapture.includes('RCPT TO:<correo@test.com>') &&
+      smtpCapture.includes('Subject: =?UTF-8?B?') &&
+      smtpCapture.includes('/restablecer?token='));
+    const token2 = (smtpCapture.match(/restablecer\?token=([a-f0-9]+)/) || [])[1];
+    const reset2 = await fetch(base2 + '/api/reset-password', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: token2, password: 'nueva456' }) });
+    check('SMTP: el enlace del correo restablece la clave',
+      reset2.status === 200);
+  } finally {
+    server2.kill();
+    smtpServer.close();
+    try { fs.unlinkSync(dbFile2); } catch {}
+  }
 
   console.log(`\n${passed} pruebas pasaron` +
     (process.exitCode ? ' (con fallos)' : ''));

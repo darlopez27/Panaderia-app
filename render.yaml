@@ -14,6 +14,23 @@ services:
         fromDatabase:
           name: panaderia-db
           property: connectionString
+      # Opcionales: Render te pedirá estos valores al aplicar el
+      # Blueprint. Sin SMTP no llega el correo de recuperación;
+      # los avisos push funcionan sin claves (se generan solas).
+      - key: APP_URL
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
 
 databases:
   - name: panaderia-db

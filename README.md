@@ -8,9 +8,9 @@ panaderías: cada una crea su cuenta y sus datos quedan separados.
 
 **Administrador** (el dueño, con su cuenta). Pestañas de abajo:
 
-- **Hoy:** pedidos y ventas del día, pendientes, próximas entregas y
-  el enlace para clientes. La alerta «Por agotarse» solo aparece
-  cuando algo llega a su mínimo.
+- **Hoy:** pedidos y ventas del día, pendientes, próximas entregas,
+  el enlace para clientes y la tarjeta **Avisos en este teléfono**.
+  La alerta «Por agotarse» solo aparece cuando algo llega a su mínimo.
 - **Pedidos:** pedidos recibidos y manuales, solo **Pendiente** como
   control de entrega, pago, editar y eliminar.
 - **Chat:** conversaciones con los clientes; responde como la panadería.
@@ -63,7 +63,9 @@ vez instalado, la opción de instalar desaparece.
 1. Descarga el zip y descomprímelo en una carpeta nueva.
 2. Entra a tu repositorio en GitHub.
 3. Toca **Add file** → **Upload files**.
-4. Arrastra `server.js` y la carpeta `public` completa.
+4. Arrastra `server.js` y la carpeta `public` completa. (Esta versión
+   no necesita archivos nuevos en GitHub: los avisos push no usan
+   librerías nuevas.)
 5. Toca el botón verde **Commit changes**. Render actualiza solo en
    pocos minutos y los datos se quedan.
 
@@ -79,20 +81,103 @@ visitas (la primera visita tarda como 1 minuto) y la Postgres gratuita
 caduca a los 30 días. Antes de vender el servicio hay que pasar a un
 plan pagado (por ejemplo Railway, $5/mes).
 
+## Avisos push (pedido nuevo y chat, aunque la app esté cerrada)
+
+En la pestaña **Hoy**, tarjeta **Avisos en este teléfono**, el dueño
+toca **Activar avisos en este teléfono** y acepta el permiso. Desde
+ahí le llega una notificación cuando entra un pedido nuevo o un
+mensaje de chat del cliente, aunque la app esté cerrada. Puede
+probarla con **Probar aviso** y quitarla con **Desactivar avisos**.
+Cada panadería solo recibe los avisos de sus propios pedidos y chats;
+si un teléfono cambia de cuenta, sus avisos pasan a la cuenta nueva,
+y al cerrar sesión se quitan de ese teléfono.
+
+- **Android (Chrome):** funciona directo, con o sin icono instalado.
+- **iPhone:** Apple solo permite avisos push si la app está instalada
+  en la pantalla de inicio (Compartir → Agregar a pantalla de inicio)
+  y se abre desde el icono. Sin instalar, no hay avisos en iPhone.
+- Si el permiso quedó bloqueado, hay que activarlo en los ajustes del
+  navegador para esta página; la app lo explica en pantalla.
+- No hay que configurar claves: las VAPID se generan solas la primera
+  vez y quedan guardadas en la base de datos. Solo se recomienda
+  poner `VAPID_SUBJECT=mailto:tu-correo@ejemplo.com` en el entorno
+  (ver `.env.example`). La clave privada nunca llega al navegador.
+- Ojo con el plan gratuito de Render: si el servicio está dormido, el
+  primer pedido tarda como 1 minuto en despertar el servidor y el
+  aviso sale al despertar. En hosting pago no se duerme.
+
 ## Recuperación de contraseña por correo
 
 El enlace de recuperación llega por correo solo si el servidor tiene
-SMTP configurado. En Render → servicio → **Environment** agrega
-`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` y
-`APP_URL` (ver `.env.example`).
+SMTP configurado. Si no lo está, la app lo dice en pantalla («el
+correo de recuperación todavía no está configurado en el servidor»)
+en vez de prometer un correo que nunca llega.
+
+En Render → tu servicio → **Environment** → **Add Environment
+Variable**, agrega una por una y toca **Save Changes** (ver también
+`.env.example`). Ejemplo gratuito con **Brevo** (brevo.com): crea tu
+cuenta, verifica tu correo remitente y en Settings → SMTP & API
+copia tu clave SMTP.
+
+| Variable | Valor de ejemplo |
+|---|---|
+| `SMTP_HOST` | `smtp-relay.brevo.com` |
+| `SMTP_PORT` | `587` |
+| `SMTP_USER` | tu correo verificado en Brevo |
+| `SMTP_PASS` | tu clave SMTP de Brevo (no tu clave de la cuenta) |
+| `SMTP_FROM` | `Panadería <tu-correo-verificado@ejemplo.com>` |
+| `APP_URL` | `https://panaderia-app-2shf.onrender.com` |
+
+Alternativa con Gmail: `SMTP_HOST=smtp.gmail.com`, puerto `587`,
+`SMTP_USER` tu Gmail y `SMTP_PASS` una **contraseña de aplicación**
+de Google (requiere verificación en 2 pasos; no es tu clave normal).
+Nunca compartas estas claves por chat ni las subas a GitHub: van solo
+en las variables de entorno del hosting. El enlace vence en 1 hora y
+sirve una sola vez.
+
+## Pasar a hosting pago sin perder datos (antes de vender)
+
+La app ya está lista: funciona igual con cualquier Postgres pago
+poniendo su `DATABASE_URL` (SSL automático; `PGSSL=off` solo si el
+proveedor lo pide) y responde en `/health` para el chequeo del
+proveedor. Ejemplo con **Railway** (plan Hobby, unos $5/mes):
+
+1. En Railway crea un proyecto nuevo y agrega un servicio
+   **PostgreSQL** y un servicio desde tu repositorio de GitHub
+   (el mismo de la app; `railway.json` ya trae el arranque y el
+   chequeo `/health`).
+2. Copia los datos de Render a Railway sin perder nada. En Render →
+   tu base de datos → copia la **External Database URL**; en Railway
+   → PostgreSQL → Variables copia `DATABASE_PUBLIC_URL`. Desde una
+   computadora con PostgreSQL instalado:
+   `pg_dump "URL_EXTERNA_DE_RENDER" | psql "URL_PUBLICA_DE_RAILWAY"`
+   Esto copia panaderías, productos, pedidos, chats, suscripciones
+   de avisos y las claves VAPID guardadas.
+3. En el servicio web de Railway → **Variables** pon:
+   `DATABASE_URL` referenciando la del Postgres de Railway
+   (`${{Postgres.DATABASE_URL}}`), un `SESSION_SECRET` nuevo y largo,
+   `APP_URL` con la dirección nueva, las variables `SMTP_*` de
+   arriba y `VAPID_SUBJECT`. No definas `PORT`.
+4. Genera el dominio en Railway (Settings → Networking → Generate
+   Domain), abre la app, entra con tu cuenta y comprueba que están
+   tus productos y pedidos. Activa los avisos en tu teléfono y manda
+   un pedido de prueba desde el enlace de clientes.
+5. Recién cuando todo funcione, comparte el enlace nuevo con las
+   panaderías y apaga/borra el servicio gratuito de Render. Haz la
+   migración **antes** de que la Postgres gratuita de Render caduque
+   (30 días desde que se creó): si caduca sin copia, los datos se
+   pierden.
 
 ## Archivos
 
 - `server.js` — servidor completo (cuentas, pedidos, productos,
-  insumos, chat, tasa BCV, recuperación de cuenta).
-- `public/` — interfaz del administrador y del cliente.
+  insumos, chat, tasa BCV, recuperación de cuenta, avisos push).
+- `public/` — interfaz del administrador y del cliente (incluye el
+  service worker que muestra los avisos push).
 - `test/smoke.mjs` — pruebas automáticas: `npm test`.
 - `render.yaml` — configuración para Render.
+- `railway.json` — arranque y chequeo de salud para Railway.
+- `.env.example` — variables de entorno con ejemplos.
 
 Correrla en tu computadora: `npm install` y `npm start`
 (usa SQLite local si no hay `DATABASE_URL`).
